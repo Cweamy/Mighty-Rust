@@ -1354,7 +1354,7 @@ impl Strike {
                 None
             };
             let frame = if strip.is_none() {
-                crate::eat::windows::capture(game)
+                crate::eat::windows::visible_hud(game)
             } else {
                 None
             };

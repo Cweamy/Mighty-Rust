@@ -18,7 +18,12 @@ impl Monitor {
             return false;
         }
         self.0 = Some(Instant::now());
-        capture(ui.game).is_some_and(|frame| visible(&frame))
+        let frame = if ui.strike.testing() {
+            crate::eat::windows::visible_hud(ui.game).or_else(|| capture(ui.game))
+        } else {
+            capture(ui.game)
+        };
+        frame.is_some_and(|frame| visible(&frame))
     }
 }
 

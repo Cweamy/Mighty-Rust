@@ -15,6 +15,21 @@ pub fn capture(game: HWND) -> Option<Frame> {
             .map(Frame::from_bgra)
     })
 }
+// Avoid asking Roblox to repaint via PrintWindow during repeated HUD polls.
+// Keep these desktop pixels separate from inventory and payment checks.
+pub(crate) fn visible_hud(game: HWND) -> Option<Frame> {
+    use crate::recording::capture::{Area, Capture};
+    thread_local! {
+        static HUD: std::cell::RefCell<Capture> = std::cell::RefCell::default();
+    }
+    HUD.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()?
+            .client_region(game, Area::CLIENT)
+            .map(Frame::from_bgra)
+    })
+}
+
 pub fn ready(game: HWND) -> bool {
     unsafe {
         GetForegroundWindow() == game
