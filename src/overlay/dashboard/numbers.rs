@@ -171,7 +171,7 @@ impl Overlay {
 
 #[test]
 fn input_cancel_and_validation_leave_shared_settings_intact() {
-    let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+    let mut ui = Overlay::new(null_mut(), 800).unwrap();
     ui.eat.config = crate::eat::Config::default();
     ui.combat.cfg = crate::combat::Config::default();
     for (field, value) in [
@@ -201,7 +201,7 @@ fn input_cancel_and_validation_leave_shared_settings_intact() {
 
 #[test]
 fn food_sliders_cannot_cross_or_write_during_a_drag() {
-    let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+    let mut ui = Overlay::new(null_mut(), 800).unwrap();
     ui.eat.config = crate::eat::Config::default();
     for end in [W - 20, W - 31] {
         let (left, width) = food_track(end);

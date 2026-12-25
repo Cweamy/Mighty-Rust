@@ -119,8 +119,7 @@ impl Shortcut {
             return false;
         }
         let events = self.inputs();
-        let size = size_of::<INPUT>() as i32;
-        let n = unsafe { SendInput(events.len() as u32, events.as_ptr(), size) } as usize;
+        let n = crate::eat::windows::send_batch(&events) as usize;
         if n == events.len() {
             return true;
         }
@@ -128,9 +127,7 @@ impl Shortcut {
         let held = n.min(events.len() - n);
         if held > 0 {
             let tail = &events[events.len() - held..];
-            unsafe {
-                SendInput(held as u32, tail.as_ptr(), size);
-            }
+            crate::eat::windows::send_batch(tail);
         }
         false
     }

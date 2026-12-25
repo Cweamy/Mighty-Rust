@@ -774,7 +774,7 @@ impl Lift {
                 || self.session.paid
             {
                 self.selection = None;
-            } else if input.aiming_at_station() && self.session.wait_for_refill(v, now) {
+            } else if input.aiming_at_button() && self.session.wait_for_refill(v, now) {
                 // Before mouse-down we can pause aiming. Once it is down the
                 // pending release must always be polled, even if stamina drops.
                 return;
@@ -874,7 +874,7 @@ impl Lift {
                 if let Click::Level(level) = click {
                     let spot = click.point();
                     if vision::safe(spot)
-                        && let Some(p) = windows::Pending::station(game, spot)
+                        && let Some(p) = windows::Pending::button(game, spot)
                     {
                         self.selection = Some((level, p));
                     } else {

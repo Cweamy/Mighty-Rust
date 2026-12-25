@@ -307,6 +307,45 @@ enum Event {
 #[cfg(test)]
 const DIRS: [u16; 4] = [VK_W, VK_A, VK_D, VK_S];
 
+const DASH_RECOVERY_MS: u64 = 220;
+const DASH_REFILL_MS: u64 = 3000;
+const DASH_LIMIT: u8 = 3;
+
+#[derive(Default)]
+struct Dashes {
+    used: u8,
+    refill_at: u64,
+    last: Option<u16>,
+    total: usize,
+}
+impl Dashes {
+    fn remaining(&self, now: u64) -> u8 {
+        if now >= self.refill_at {
+            DASH_LIMIT
+        } else {
+            DASH_LIMIT - self.used
+        }
+    }
+    fn allowed(&self, now: u64, side: u16) -> bool {
+        matches!(side, VK_A | VK_D) && self.last != Some(side) && self.remaining(now) > 0
+    }
+    // Only a successfully sent Q-down spends a charge. Each one moves
+    // the single refill deadline for the whole pool.
+    fn sent(&mut self, now: u64, side: u16) {
+        debug_assert!(self.allowed(now, side));
+        self.used = DASH_LIMIT - self.remaining(now) + 1;
+        self.last = Some(side);
+        self.refill_at = now + DASH_REFILL_MS;
+        self.total += 1;
+    }
+    fn status(&self, now: u64) -> (u8, u64) {
+        (
+            self.remaining(now),
+            self.refill_at.saturating_sub(now).div_ceil(100),
+        )
+    }
+}
+
 #[derive(Default)]
 struct Sprint {
     queue: std::collections::VecDeque<(u64, Event)>,
@@ -317,6 +356,7 @@ struct Sprint {
     recover_until: u64,
     // Side key owned across a dash and the next double tap.
     dash_side: Option<u16>,
+    dashes: Dashes,
     seed: u64,
     last_route: usize,
     // History is updated only when a real camera movement is sent.
@@ -421,7 +461,7 @@ impl Sprint {
         ]);
         true
     }
-    fn plan(&mut self) {
+    fn plan(&mut self, now: u64) {
         use Event::*;
         let retry = std::mem::take(&mut self.retry_forward);
         let n = routes::ROUTES.len();
@@ -437,6 +477,7 @@ impl Sprint {
         // Mirror the next route to match the direction already held.
         let mirror = match carry {
             Some(k) if r.side != VK_W => k != r.side,
+            None if r.dash.1 > 0 && self.dashes.last.is_some() => self.dashes.last == Some(r.side),
             _ => self.random().is_multiple_of(2),
         };
         let opposite = |k| if k == VK_A { VK_D } else { VK_A };
@@ -468,15 +509,19 @@ impl Sprint {
         // W needs two uninterrupted edges. Strafe before the pair or after it.
         let mut events = vec![(hold, Key(VK_W, false))];
         let mut end = hold + 110;
+        let (offset, duration) = r.dash;
+        let dash = (hold as i32 + offset) as u64;
+        // A carried strafe must stay held through the W pair. When it matches
+        // the previous dash, run this route normally without pressing Q.
+        let dash_at = now + 30 + gap + dash;
+        let can_dash = duration > 0 && side.is_some_and(|key| self.dashes.allowed(dash_at, key));
         if !retry {
-            let (offset, duration) = r.dash;
-            let dash = (hold as i32 + offset) as u64;
-            if duration > 0 {
+            if can_dash {
                 events.extend([(dash, Key(VK_Q, true)), (dash + duration, Key(VK_Q, false))]);
                 end = end.max(dash + duration + 85);
             }
             if r.jump > 0 {
-                let jump = if duration > 0 {
+                let jump = if can_dash {
                     dash.saturating_sub(48)
                 } else {
                     hold / 2
@@ -507,7 +552,7 @@ impl Sprint {
                 key = opposite(key);
                 events.push((cut, Key(key, true)));
             }
-            if r.dash.1 > 0 {
+            if can_dash {
                 self.dash_side = Some(key);
             } else {
                 events.push((end, Key(key, false)));
@@ -543,7 +588,7 @@ impl Sprint {
                 if now < self.recover_until {
                     return None;
                 }
-                self.plan();
+                self.plan(now);
             }
         }
         let (delay, event) = self.queue.pop_front()?;
@@ -580,22 +625,22 @@ impl Sprint {
             Event::Key(VK_Q, true) => self.phase = "Dash",
             Event::Key(VK_Q, false) => {
                 self.phase = "Dash recovery";
-                // Count from Q-up, allowing 10 ms margin over the 110 ms cooldown.
-                self.recover_until = self.recover_until.max(now + 120);
+                // Wait from the actual Q release, even if the timer ran late.
+                self.recover_until = self.recover_until.max(now + DASH_RECOVERY_MS);
             }
             _ => {}
         }
         Some(event)
     }
 }
-pub(crate) fn movement_key(code: u16, down: bool) -> bool {
+pub(crate) fn movement_input(code: u16, down: bool) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(code as u32, MAPVK_VK_TO_VSC) };
     let extended = if matches!(code, VK_UP | VK_DOWN) {
         KEYEVENTF_EXTENDEDKEY
     } else {
         0
     };
-    send(INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
@@ -605,7 +650,10 @@ pub(crate) fn movement_key(code: u16, down: bool) -> bool {
                 ..Default::default()
             },
         },
-    })
+    }
+}
+pub(crate) fn movement_key(code: u16, down: bool) -> bool {
+    send(movement_input(code, down))
 }
 // mouse_event with ABSOLUTE maps to the primary screen. Aim at pixel centers.
 fn normalized(pixel: i32, size: i32) -> Option<i32> {
@@ -968,6 +1016,24 @@ impl Combat {
     pub fn alert(&self) -> Option<String> {
         self.detector.hp.map(|hp| format!("Attacked   {hp}% HP"))
     }
+    pub fn dash_status(&self) -> (u8, u64) {
+        self.sprint
+            .dashes
+            .status(self.started.elapsed().as_millis() as u64)
+    }
+    pub fn dash_label(&self) -> String {
+        let (left, tenths) = self.dash_status();
+        let total = self.sprint.dashes.total;
+        if tenths == 0 {
+            format!("Dash {left}/3  ·  {total} used")
+        } else {
+            format!(
+                "Dash {left}/3  ·  {}.{}s  ·  {total} used",
+                tenths / 10,
+                tenths % 10
+            )
+        }
+    }
     pub fn movement(&self) -> Option<(usize, &'static str, &'static str)> {
         let s = &self.sprint;
         let direction = match s.direction {
@@ -993,6 +1059,8 @@ impl Combat {
         self.sprint.round = 0;
         self.sprint.last_turns = [0; 3];
         self.sprint.pairs = 0;
+        // Restarting a test must not replenish unspent cooldown time.
+        self.sprint.dashes.total = 0;
         self.sprint.turns = 0;
         self.sprint.breakouts = 0;
         self.sprint.full_since = None;
@@ -1034,8 +1102,11 @@ impl Combat {
         self.result = why.into();
         if self.result == "Test complete" && self.test == Test::Movement {
             self.result = format!(
-                "{} W pairs · {} flicks · {} wall cuts",
-                self.sprint.pairs, self.sprint.turns, self.sprint.breakouts
+                "{} W pairs · {} dashes · {} flicks · {} wall cuts",
+                self.sprint.pairs,
+                self.sprint.dashes.total,
+                self.sprint.turns,
+                self.sprint.breakouts
             );
         } else if let Some((n, dir, phase)) = self.movement() {
             self.result
@@ -1160,6 +1231,12 @@ impl Combat {
                         return false;
                     }
                     if down {
+                        if code == VK_Q {
+                            self.sprint.dashes.sent(
+                                self.started.elapsed().as_millis() as u64,
+                                self.sprint.direction,
+                            );
+                        }
                         self.held.push(code);
                     } else {
                         self.held.retain(|&k| k != code);
@@ -1243,11 +1320,9 @@ impl Combat {
                 self.end_test("Stopped - panel open");
             } else if unsafe { GetForegroundWindow() != game } || !is_player(game) {
                 self.end_test("Stopped - Roblox lost focus");
-            } else if [
-                VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_ESCAPE,
-            ]
-            .into_iter()
-            .any(pressed)
+            } else if [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_ESCAPE]
+                .into_iter()
+                .any(pressed)
             {
                 self.end_test("Stopped by input");
             } else if self.test.scans() {
@@ -1331,7 +1406,7 @@ impl Combat {
         }
         if !collapsed
             || unsafe { GetForegroundWindow() != game }
-            || [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_LBUTTON]
+            || [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON]
                 .into_iter()
                 .any(pressed)
         {
@@ -1428,7 +1503,7 @@ mod tests {
             assert_eq!(stamina(&f), Some(pct as u8));
         }
         let mut c = Combat::load(std::env::temp_dir().join("mighty-rust-stamina-test"));
-        c.sprint.plan();
+        c.sprint.plan(0);
         c.update_stamina(Some(15), 0);
         assert!(!c.sprint.walking);
         c.update_stamina(Some(14), 1);
@@ -1568,7 +1643,7 @@ mod tests {
         let mut held = Vec::new();
         for i in 0..10000 {
             let last = s.last_route;
-            s.plan();
+            s.plan(0);
             if i > 0 {
                 assert_ne!(last, s.last_route);
             }
@@ -1661,6 +1736,54 @@ mod tests {
         assert_eq!(flick_delta([0, 3, -7, 0, 0], 1500), None);
     }
     #[test]
+    fn dash_pool_refills_together_after_last_and_preserves_direction() {
+        let mut d = Dashes::default();
+        assert_eq!(d.status(0), (3, 0));
+        d.sent(100, VK_A);
+        assert!(!d.allowed(101, VK_A));
+        assert!(d.allowed(101, VK_D));
+        d.sent(900, VK_D);
+        assert_eq!(d.status(1000), (1, 29));
+        assert!(d.allowed(1600, VK_A));
+        d.sent(1600, VK_A);
+        assert_eq!(d.status(3100), (0, 15));
+        assert!(!d.allowed(4599, VK_D));
+        assert_eq!(d.status(4600), (3, 0));
+        assert!(!d.allowed(4600, VK_A));
+        d.sent(4600, VK_D);
+        assert_eq!(d.status(4600), (2, 30));
+        assert_eq!(d.total, 4);
+    }
+    #[test]
+    fn planned_dashes_use_alternating_held_keys_and_respect_shared_budget() {
+        let mut s = Sprint::default();
+        let mut held = None;
+        let mut history = Vec::new();
+        for now in (0..120000).step_by(16) {
+            while let Some(event) = s.advance(now) {
+                match event {
+                    Event::Key(k @ (VK_A | VK_D), true) => held = Some(k),
+                    Event::Key(VK_A | VK_D, false) => held = None,
+                    Event::Key(VK_Q, true) => {
+                        let side = held.unwrap();
+                        assert_eq!(s.direction, side);
+                        assert!(s.dashes.allowed(now, side));
+                        s.dashes.sent(now, side);
+                        history.push((now, side));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(history.len() > 10);
+        assert!(history.windows(2).all(|p| p[0].1 != p[1].1));
+        assert!(
+            history
+                .windows(4)
+                .all(|p| p.windows(2).any(|q| q[1].0 - q[0].0 >= 3000))
+        );
+    }
+    #[test]
     fn dash_restart_keeps_strafe_through_second_w() {
         let mut s = Sprint::default();
         let mut held = None;
@@ -1691,7 +1814,7 @@ mod tests {
                             restarts += 1;
                             dash = None;
                         } else {
-                            assert!(now >= up + 120);
+                            assert!(now >= up + 220);
                             first = Some(now);
                         }
                     }
@@ -1729,7 +1852,7 @@ mod tests {
                                 assert!(now - times[n - 1] >= 50);
                             } else if n > 0 && n % 4 == 0 {
                                 if let Some(end) = dash_end.take() {
-                                    assert!(now - end >= 120);
+                                    assert!(now - end >= 220);
                                 }
                                 assert!(now - times[n - 1] >= 120);
                                 assert!(!held.contains(&VK_Q));

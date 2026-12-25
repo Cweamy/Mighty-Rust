@@ -14,6 +14,7 @@ const KEY: u32 = 0xff00ff;
 mod dashboard;
 pub(crate) mod fatigue;
 mod instance;
+mod invite;
 pub(crate) use instance::{Launch, launch};
 mod lift_clock;
 mod notifications;
@@ -34,8 +35,6 @@ const REPLAY: u32 = WM_APP + 1;
 
 struct Overlay {
     game: HWND,
-    pointer: HWND,
-    pointer_pos: Option<(i32, i32)>,
     center: (i32, i32),
     open: bool,
     hover: bool,
@@ -46,6 +45,7 @@ struct Overlay {
     picking: Option<Shop>,
     lift: crate::lift::Lift,
     treadmill: crate::treadmill::Treadmill,
+    stop_binding: bool,
     eat: crate::eat::AutoEat,
     combat: crate::combat::Combat,
     page: Option<usize>,
@@ -58,12 +58,15 @@ struct Overlay {
     replay: replay::Replay,
     signals: signals::Signals,
     prefs: notifications::Preferences,
+    food_report: bool,
+    dash_display: Option<(u8, u64)>,
     recorder: crate::recording::Recorder,
     hot: Option<Action>,
     pressed: Option<Action>,
     drag: Option<(POINT, (i32, i32))>,
     moved: bool,
     startup: bool,
+    intro_finished: Option<u32>,
     animating: bool,
     transition: std::time::Instant,
 }
@@ -94,13 +97,11 @@ unsafe fn cursor() -> POINT {
 }
 
 impl Overlay {
-    fn new(game: HWND, pointer: HWND, width: i32) -> io::Result<Self> {
+    fn new(game: HWND, width: i32) -> io::Result<Self> {
         let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
             .join("MightyRust");
         Ok(Self {
             game,
-            pointer,
-            pointer_pos: None,
             center: (width / 2, 8),
             open: true,
             hover: false,
@@ -111,6 +112,7 @@ impl Overlay {
             solo: crate::solo::Solo::load(dir.clone()),
             picking: None,
             strike: crate::strike::Strike::load(dir.clone()),
+            stop_binding: false,
             eat: crate::eat::AutoEat::load()?,
             combat: crate::combat::Combat::load(dir.clone()),
             page: None,
@@ -124,11 +126,14 @@ impl Overlay {
             signals: Default::default(),
             recorder: crate::recording::Recorder::default(),
             prefs: notifications::Preferences::load(dir),
+            food_report: false,
+            dash_display: None,
             hot: None,
             pressed: None,
             drag: None,
             moved: false,
             startup: true,
+            intro_finished: None,
             animating: true,
             transition: std::time::Instant::now(),
         })
@@ -152,6 +157,7 @@ impl Overlay {
         }
     }
     fn press(&mut self, x: i32, y: i32) -> Option<Action> {
+        self.food_report = false;
         let pressed = self.hit(x, y);
         // Cancel on X-down, before any settings commits or worker polling.
         if pressed == Some(Action::Close) {
@@ -160,6 +166,9 @@ impl Overlay {
         self.number.error.clear();
         if pressed != Some(Action::ReplayBind) {
             self.replay.cancel_binding();
+        }
+        if pressed != Some(Action::StopBind) {
+            self.stop_binding = false;
         }
         if pressed != Some(Action::Bind) {
             self.eat.binding = false;
@@ -178,6 +187,38 @@ impl Overlay {
         } else {
             None
         }
+    }
+    fn finish_intro(&mut self, tick: u32) {
+        self.open = true;
+        self.startup = false;
+        self.animating = false;
+        self.pressed = None;
+        self.moved = false;
+        self.intro_finished = Some(tick);
+    }
+    fn consume_intro_click(&mut self, x: i32, y: i32, posted: u32, now: u32) -> bool {
+        // Compare Windows message timestamps so a queued click on the final
+        // animation frame cannot be interpreted as a dashboard action.
+        let elapsed = self
+            .intro_finished
+            .map(|end| posted.wrapping_sub(end) as i32);
+        if self.startup || elapsed.is_some_and(|ms| ms <= 0) {
+            self.finish_intro(now);
+            return true;
+        }
+        // Absorb the second tap of a startup double-click on the title only.
+        if elapsed.is_some_and(|ms| ms <= 350) && self.open && self.hit(x, y) == Some(Action::Title)
+        {
+            self.pressed = None;
+            return true;
+        }
+        self.intro_finished = None;
+        false
+    }
+    fn toggle_title(&mut self) {
+        self.open = !self.open;
+        self.startup = false;
+        self.animating = false;
     }
     fn accepts_stop(&self) -> bool {
         !self.open
@@ -203,6 +244,18 @@ impl Overlay {
             None
         };
         self.stats.set_farming(farming);
+        let dash = (!self.open
+            && (self.combat.evading()
+                || self.combat.testing()
+                    && matches!(
+                        self.combat.test,
+                        crate::combat::Test::Movement | crate::combat::Test::RunList
+                    )))
+        .then(|| self.combat.dash_status());
+        if self.dash_display != dash {
+            self.dash_display = dash;
+            InvalidateRect(hwnd, null_mut(), 0);
+        }
         if self.stats.tick() && (self.open || self.combat.testing() || !self.eat.status.is_empty())
         {
             InvalidateRect(hwnd, null_mut(), 0);
@@ -212,8 +265,6 @@ impl Overlay {
             return;
         }
         if IsIconic(self.game) != 0 || IsWindowVisible(self.game) == 0 {
-            self.pointer_pos = None;
-            ShowWindow(self.pointer, SW_HIDE);
             if IsWindowVisible(hwnd) != 0 {
                 ShowWindow(hwnd, SW_HIDE);
             }
@@ -251,28 +302,11 @@ impl Overlay {
             );
         }
         let (x, y) = (p.x - left, p.y - top);
-        // The cursor has a separate click-through surface so its tail never
-        // extends the clickable area or gets cut off at the panel edges.
         let over = (0..W).contains(&x) && (0..H).contains(&y) && WindowFromPoint(p) == hwnd;
-        if over {
-            SetCursor(null_mut());
-            if self.pointer_pos != Some((p.x, p.y)) {
-                self.pointer_pos = Some((p.x, p.y));
-                SetWindowPos(
-                    self.pointer,
-                    null_mut(),
-                    p.x - 12,
-                    p.y - 15,
-                    24,
-                    30,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
-                );
-            }
-        } else if self.pointer_pos.is_some() {
-            self.pointer_pos = None;
-            ShowWindow(self.pointer, SW_HIDE);
-            SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
-        }
+        self.update_hover(hwnd, over, x, y);
+    }
+
+    unsafe fn update_hover(&mut self, hwnd: HWND, over: bool, x: i32, y: i32) {
         let hover = over && (0..TITLE).contains(&y) && (0..W).contains(&x);
         let hot = if over && !self.animating {
             self.hit(x, y)
@@ -282,8 +316,9 @@ impl Overlay {
         if hover != self.hover || hot != self.hot || self.animating {
             self.hot = hot;
             if self.animating && self.transition.elapsed().as_secs_f32() >= 1.80 {
-                self.animating = false;
-                self.startup = false;
+                self.finish_intro(
+                    windows_sys::Win32::System::SystemInformation::GetTickCount64() as u32,
+                );
             }
             self.hover = hover;
             InvalidateRect(hwnd, null_mut(), 0);
@@ -321,6 +356,21 @@ impl Overlay {
             self.grip(dc, x + width);
             if self.recorder.enabled() {
                 fill(dc, x + 16, 23, 7, 7, 0x575fff);
+            }
+            if self.combat.evading() {
+                let title = self.combat.alert().unwrap_or_else(|| "Evading".into());
+                let phase = self.combat.movement().map_or("Run", |(_, _, phase)| phase);
+                centered_label(
+                    dc,
+                    W / 2,
+                    18,
+                    234,
+                    &format!("{title}  /  {phase}"),
+                    14,
+                    0x8080ff,
+                );
+                centered_label(dc, W / 2, 36, 234, &self.combat.dash_label(), 12, white);
+                return;
             }
             if self.lift.mode().is_some() || self.treadmill.mode().is_some() {
                 let (title, line) = if self.lift.eating || self.treadmill.eating {
@@ -388,9 +438,7 @@ impl Overlay {
                     dc,
                     W / 2,
                     36,
-                    &if let Some(n) = self.strike.bag.warning() {
-                        format!("No gain {n}/3 · Check bag")
-                    } else if let Some(note) = self.strike.scalar_note() {
+                    &if let Some(note) = self.strike.scalar_note() {
                         format!("Scalar · {note}")
                     } else if let Some(done) = self.strike.test_sets {
                         format!("Fatigue test   {done}/7 sets")
@@ -403,7 +451,11 @@ impl Overlay {
                             self.strike.estimate()
                         )
                     } else {
-                        format!("{}   /   Any key to stop", self.strike.audio_status())
+                        format!(
+                            "{}   /   {} to stop",
+                            self.strike.audio_status(),
+                            self.eat.config.stop_name()
+                        )
                     },
                     12,
                     0x6260ff,
@@ -426,14 +478,23 @@ impl Overlay {
                     _ => title,
                 };
                 label(dc, W / 2, 18, &title, 15, white);
-                label(
-                    dc,
-                    W / 2,
-                    36,
-                    &format!("{} s   /   Any key to stop", self.combat.seconds()),
-                    12,
-                    0x6260ff,
-                );
+                let detail = if matches!(
+                    self.combat.test,
+                    crate::combat::Test::Movement | crate::combat::Test::RunList
+                ) {
+                    format!(
+                        "{}s  /  {}",
+                        self.combat.seconds(),
+                        self.combat.dash_label()
+                    )
+                } else {
+                    format!(
+                        "{} s   /   {} to stop",
+                        self.combat.seconds(),
+                        self.eat.config.stop_name()
+                    )
+                };
+                centered_label(dc, W / 2, 36, 234, &detail, 12, 0x6260ff);
                 return;
             }
             if let Some(alert) = self.combat.alert() {
@@ -495,6 +556,46 @@ unsafe fn corners(dc: HDC, x: i32, y: i32, w: i32, h: i32, n: i32, c: u32) {
         }
     }
 }
+// GDI fonts are shared across paints on the UI thread. Each drawing helper
+// restores the previous selection before the thread's cache is destroyed.
+#[derive(Default)]
+struct Fonts(std::collections::HashMap<(i32, i32, bool), HFONT>);
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for font in self.0.values() {
+            unsafe {
+                DeleteObject(*font);
+            }
+        }
+    }
+}
+fn ui_font(size: i32, weight: i32, mono: bool) -> HFONT {
+    thread_local! {static FONTS:std::cell::RefCell<Fonts>=Default::default();}
+    FONTS.with(|cache| {
+        *cache
+            .borrow_mut()
+            .0
+            .entry((size, weight, mono))
+            .or_insert_with(|| unsafe {
+                CreateFontW(
+                    -size,
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    4,
+                    0,
+                    if mono { w!("Consolas") } else { w!("Segoe UI") },
+                )
+            })
+    })
+}
 unsafe fn label(dc: HDC, x: i32, y: i32, text: &str, size: i32, color: u32) {
     centered_label(dc, x, y, 208, text, size, color);
 }
@@ -502,7 +603,7 @@ unsafe fn centered_label(dc: HDC, x: i32, y: i32, width: i32, text: &str, size: 
     if text.is_empty() {
         return;
     }
-    let font = CreateFontW(-size, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, w!("Segoe UI"));
+    let font = ui_font(size, 600, false);
     let old = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, color);
@@ -521,26 +622,6 @@ unsafe fn centered_label(dc: HDC, x: i32, y: i32, width: i32, text: &str, size: 
         DT_SINGLELINE | DT_CENTER | DT_VCENTER,
     );
     SelectObject(dc, old);
-    DeleteObject(font);
-}
-
-unsafe extern "system" fn pointer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_NCHITTEST {
-        return HTTRANSPARENT as LRESULT;
-    }
-    if msg == WM_PAINT {
-        let mut ps = PAINTSTRUCT::default();
-        let dc = BeginPaint(hwnd, &mut ps);
-        fill(dc, 0, 0, 24, 30, KEY);
-        // A one-pixel crosshair centered on the actual click point.
-        fill(dc, 4, 14, 17, 3, 0x101010);
-        fill(dc, 11, 7, 3, 17, 0x101010);
-        fill(dc, 5, 15, 15, 1, 0xffffff);
-        fill(dc, 12, 8, 1, 15, 0xffffff);
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-    DefWindowProcW(hwnd, msg, wp, lp)
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -556,12 +637,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         return MA_ACTIVATE as LRESULT;
     }
     if msg == WM_SETCURSOR {
-        SetCursor(null_mut());
+        SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
         return 1;
     }
     if msg == WM_DESTROY {
         PostQuitMessage(0);
         return 0;
+    }
+    if msg == WM_ERASEBKGND {
+        return 1;
     }
     if msg == WM_PAINT {
         let mut ps = PAINTSTRUCT::default();
@@ -600,33 +684,6 @@ pub fn run(game: HWND) -> io::Result<()> {
         }
         let instance = GetModuleHandleW(null_mut());
         let hwnd = window::create(game)?;
-        let pointer_class = w!("MightyRustPointer");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(pointer_proc),
-            hInstance: instance,
-            lpszClassName: pointer_class,
-            ..Default::default()
-        };
-        if RegisterClassW(&wc) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let pointer = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-            pointer_class,
-            null_mut(),
-            WS_POPUP,
-            0,
-            0,
-            24,
-            30,
-            hwnd,
-            null_mut(),
-            instance,
-            null_mut(),
-        );
-        if pointer.is_null() || SetLayeredWindowAttributes(pointer, KEY, 255, LWA_COLORKEY) == 0 {
-            return Err(io::Error::last_os_error());
-        }
         // A faint, owned layer intercepts the setup click even without foreground focus.
         let picker_class = w!("MightyRustSpeedPicker");
         let wc = WNDCLASSW {
@@ -680,7 +737,7 @@ pub fn run(game: HWND) -> io::Result<()> {
         }
         let previous = SelectObject(buffer, bitmap);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, buffer as isize);
-        let mut ui = Overlay::new(game, pointer, dimensions(game)?.0.0)?;
+        let mut ui = Overlay::new(game, dimensions(game)?.0.0)?;
         ui.paint(buffer);
         ui.sync(hwnd);
         InvalidateRect(hwnd, null_mut(), 0);
@@ -695,6 +752,7 @@ pub fn run(game: HWND) -> io::Result<()> {
         let mut right_pressed = false;
         let mut msg = MSG::default();
         let mut lifting_clock = lift_clock::LiftClock::default();
+        let mut invite = invite::Invite::default();
         let mut stop_keys = stop::StopKeys::default();
         while instance::wait(&ui, || {
             lifting_clock.next(
@@ -705,8 +763,8 @@ pub fn run(game: HWND) -> io::Result<()> {
         }) {
             let mut manual_stop = false;
             if msg.message == WM_INPUT {
-                manual_stop =
-                    ui.accepts_stop() && stop_keys.pressed(msg.lParam, game, ui.replay.key);
+                manual_stop = ui.accepts_stop()
+                    && stop_keys.pressed(msg.lParam, game, ui.replay.key, ui.eat.config.stop_key);
                 DispatchMessageW(&msg);
                 if !manual_stop {
                     continue;
@@ -718,6 +776,9 @@ pub fn run(game: HWND) -> io::Result<()> {
                 manual_stop |=
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(27) < 0;
             }
+            if manual_stop {
+                crate::eat::windows::release_held_keys();
+            }
             if msg.message == WM_TIMER
                 && ui
                     .updates
@@ -728,8 +789,22 @@ pub fn run(game: HWND) -> io::Result<()> {
             if msg.message == WM_TIMER && ui.prefs.poll(game, ui.stats.active.is_some()) {
                 InvalidateRect(hwnd, null_mut(), 0);
             }
+            if msg.message == WM_TIMER
+                && invite.tick(
+                    game,
+                    !manual_stop
+                        && !ui.open
+                        && !ui.eat.busy()
+                        && !ui.combat.evading()
+                        && (ui.stats.active.is_some() || (ui.strike.testing() && ui.strike.auto)),
+                )
+            {
+                continue;
+            }
             match msg.message {
-                SHOW_DASHBOARD if !ui.open && ui.picking.is_none() => {
+                SHOW_DASHBOARD
+                    if !ui.open && ui.picking.is_none() && GetForegroundWindow() == hwnd =>
+                {
                     ui.open = true;
                     ui.startup = false;
                     ui.animating = false;
@@ -743,6 +818,7 @@ pub fn run(game: HWND) -> io::Result<()> {
                     ui.open = true;
                     ui.page = None;
                     ui.config_open = false;
+                    ui.intro_finished = None;
                     ui.startup = true;
                     ui.animating = true;
                     ui.transition = std::time::Instant::now();
@@ -782,6 +858,17 @@ pub fn run(game: HWND) -> io::Result<()> {
                     ui.strike.key(msg.wParam as u16);
                     InvalidateRect(hwnd, null_mut(), 0);
                 }
+                WM_KEYDOWN if ui.stop_binding => {
+                    let k = msg.wParam as u16;
+                    if k == 27 {
+                        ui.stop_binding = false;
+                    } else if k == 8 || crate::eat::Config::can_stop(k) {
+                        ui.eat.config.stop_key = (k != 8).then_some(k);
+                        ui.stop_binding = false;
+                        ui.eat.save();
+                    }
+                    InvalidateRect(hwnd, null_mut(), 0);
+                }
                 WM_KEYDOWN if ui.eat.binding => {
                     ui.eat.bind(msg.wParam as u16);
                     InvalidateRect(hwnd, null_mut(), 0);
@@ -807,6 +894,7 @@ pub fn run(game: HWND) -> io::Result<()> {
                     {
                         ui.commit_number();
                         ui.prefs.commit();
+                        ui.stop_binding = false;
                         ui.eat.binding = false;
                         ui.replay.cancel_binding();
                         ui.scrolling.wheel((msg.wParam >> 16) as i16 as i32);
@@ -1078,7 +1166,14 @@ pub fn run(game: HWND) -> io::Result<()> {
                 }
                 WM_MOUSEMOVE if msg.wParam & 2 == 0 => {
                     right_pressed = false;
-                    ui.sync(hwnd);
+                    if ui.drag.is_some() {
+                        ui.sync(hwnd);
+                    } else if msg.hwnd == hwnd {
+                        // Mouse messages already contain client coordinates. Leave
+                        // window positioning and stats writes to the timer.
+                        let (x, y) = click_point(msg.lParam);
+                        ui.update_hover(hwnd, true, x, y);
+                    }
                 }
                 WM_RBUTTONUP if right_pressed => {
                     DestroyWindow(hwnd);
@@ -1088,9 +1183,10 @@ pub fn run(game: HWND) -> io::Result<()> {
                     ui.eat.interrupt();
                     let (x, y) = click_point(msg.lParam);
                     // A click can finish the intro, but never trigger a hidden action.
-                    if ui.startup {
-                        ui.startup = false;
-                        ui.animating = false;
+                    let now =
+                        windows_sys::Win32::System::SystemInformation::GetTickCount64() as u32;
+                    if ui.consume_intro_click(x, y, msg.time, now) {
+                        ui.sync(hwnd);
                         InvalidateRect(hwnd, null_mut(), 0);
                     } else {
                         ui.pressed = ui.press(x, y);
@@ -1098,7 +1194,7 @@ pub fn run(game: HWND) -> io::Result<()> {
                         // Navigate on press. Keep settings and game inputs on release.
                         match ui.pressed {
                             Some(Action::Title) if !ui.open => {
-                                ui.open = true;
+                                ui.toggle_title();
                                 ui.pressed = None;
                             }
                             Some(Action::ExpandActivity) => {
@@ -1341,6 +1437,14 @@ pub fn run(game: HWND) -> io::Result<()> {
                                     }
                                 }
                             }
+                            Some(Action::StopBind) => {
+                                ui.stop_binding = !ui.stop_binding;
+                                SetForegroundWindow(hwnd);
+                            }
+                            Some(Action::StopReset) => {
+                                ui.eat.config.stop_key = crate::eat::Config::default().stop_key;
+                                ui.eat.save();
+                            }
                             Some(Action::Bind) => {
                                 ui.eat.binding = !ui.eat.binding;
                                 SetForegroundWindow(hwnd);
@@ -1349,6 +1453,7 @@ pub fn run(game: HWND) -> io::Result<()> {
                                 ui.eat.tick(game, &mut ui.stats, None);
                                 ui.combat.suspend();
                                 ui.solo.start_food_test();
+                                ui.food_report = true;
                                 ui.open = false;
                                 ui.startup = false;
                                 ui.animating = false;
@@ -1378,13 +1483,9 @@ pub fn run(game: HWND) -> io::Result<()> {
                                 }
                                 ui.eat.save();
                             }
-                            Some(Action::Minimize | Action::Title) if !ui.animating => {
-                                ui.open = !ui.open;
-                                if !ui.open {
-                                    SetForegroundWindow(game);
-                                }
-                                ui.startup = false;
-                                ui.animating = false;
+                            Some(Action::Minimize | Action::Title) if ui.open && !ui.animating => {
+                                ui.toggle_title();
+                                SetForegroundWindow(game);
                             }
                             _ => {}
                         }
@@ -1400,6 +1501,9 @@ pub fn run(game: HWND) -> io::Result<()> {
                 }
             }
             if msg.message == WM_TIMER || msg.message == WM_LBUTTONUP {
+                if !ui.accepts_stop() {
+                    crate::eat::windows::release_held_keys();
+                }
                 ui.process_signals(hwnd);
                 if !stop_keys.arm(hwnd, ui.accepts_stop()) && ui.accepts_stop() {
                     // Without a reliable stop signal, do not begin sending game input.
@@ -1413,6 +1517,7 @@ pub fn run(game: HWND) -> io::Result<()> {
             }
         }
         ui.updates.close_pressed();
+        crate::eat::windows::release_held_keys();
         ui.finish_signals();
         ui.stats.tick();
         ui.stats.save();
@@ -1448,6 +1553,26 @@ fn inactive_title_accepts_the_first_click() {
 }
 
 #[test]
+fn intro_click_opens_once_and_keeps_normal_title_minimize() {
+    let mut ui = Overlay::new(null_mut(), 800).unwrap();
+    let (x, y) = (W / 2, TITLE / 2);
+    ui.pressed = Some(Action::Title);
+    assert!(ui.consume_intro_click(x, y, 100, 110));
+    assert!(ui.open && !ui.animating && !ui.startup && ui.pressed.is_none());
+    assert!(ui.consume_intro_click(x, y, 250, 260));
+    assert!(ui.open && ui.pressed.is_none());
+    assert!(!ui.consume_intro_click(x, y, 600, 610));
+    assert_eq!(ui.press(x, y), Some(Action::Title));
+    ui.toggle_title();
+    assert!(!ui.open);
+    ui.finish_intro(1000);
+    assert!(ui.consume_intro_click(x, y, 990, 1020));
+    assert!(ui.open && ui.pressed.is_none());
+    assert!(!ui.consume_intro_click(49, y, 1050, 1051));
+    assert_eq!(ui.press(49, y), Some(Action::Minimize));
+}
+
+#[test]
 fn startup_reveals_bar_before_title() {
     assert_eq!(reveal(0.), (20, 0.));
     assert!(reveal(0.21).0 > 20 && reveal(0.21).1 == 0.);
@@ -1463,7 +1588,7 @@ fn drag_stays_inside_game() {
 
 #[test]
 fn collapse_controls_reachable_on_all_pages() {
-    let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+    let mut ui = Overlay::new(null_mut(), 800).unwrap();
     ui.startup = false;
     ui.animating = false;
     for page in [
@@ -1494,7 +1619,11 @@ fn collapse_controls_reachable_on_all_pages() {
             ui.open = false;
             assert_eq!(ui.press(W / 2, TITLE / 2), Some(Action::Title));
             assert_eq!(ui.press(W / 2, TITLE + 20), None);
-            ui.open = true;
+            for expanded in [true, false, true] {
+                assert_eq!(ui.press(W / 2, TITLE / 2), Some(Action::Title));
+                ui.toggle_title();
+                assert_eq!(ui.open, expanded);
+            }
         }
     }
     ui.page = None;
@@ -1510,7 +1639,7 @@ fn collapse_controls_reachable_on_all_pages() {
 #[test]
 fn striking_controls_reach_only_visible_options() {
     use crate::strike::{Control, Panel};
-    let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+    let mut ui = Overlay::new(null_mut(), 800).unwrap();
     ui.startup = false;
     ui.animating = false;
     ui.page = Some(0);
@@ -1549,8 +1678,8 @@ fn striking_controls_reach_only_visible_options() {
                     Some(Action::Strike(Control::FatigueTest))
                 );
                 assert_eq!(ui.hit(350, 390), Some(Action::Strike(Control::Auto)));
-                assert_eq!(ui.hit(350, 260), Some(Action::Auto(0)));
-                assert_eq!(ui.hit(end - 16, 299), Some(Action::Threshold(false, 1)));
+                assert_eq!(ui.hit(350, 260), None);
+                assert_eq!(ui.hit(end - 16, 299), None);
             }
         }
     }
@@ -1565,13 +1694,13 @@ fn striking_controls_reach_only_visible_options() {
             Some(Action::SpeedDelay(i as usize))
         );
     }
-    assert_eq!(ui.hit(350, 260), Some(Action::Auto(1)));
+    assert_eq!(ui.hit(350, 260), None);
     assert_eq!(ui.hit(350, 390), Some(Action::UseShop(Shop::Speed)));
 }
 
 #[test]
-fn solo_buttons_target_only_its_own_shop_and_food() {
-    let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+fn solo_buttons_target_only_its_own_shop() {
+    let mut ui = Overlay::new(null_mut(), 800).unwrap();
     ui.startup = false;
     ui.animating = false;
     ui.page = Some(crate::solo::MODE);
@@ -1591,18 +1720,15 @@ fn solo_buttons_target_only_its_own_shop_and_food() {
     for i in 0..5 {
         assert_eq!(ui.hit(232 + 100 * i, 200), None);
     }
-    assert_eq!(ui.hit(350, 260), Some(Action::Auto(crate::solo::MODE)));
+    assert_eq!(ui.hit(350, 260), None);
     assert_eq!(ui.hit(350, 390), Some(Action::UseShop(Shop::Solo)));
     ui.eat.config.enabled[crate::solo::MODE] = false;
-    assert_eq!(
-        ui.hit(end - 100, 258),
-        Some(Action::Auto(crate::solo::MODE))
-    );
+    assert_eq!(ui.hit(end - 100, 258), None);
     ui.eat.config.enabled[crate::solo::MODE] = true;
-    assert_eq!(ui.hit(end - 100, 258), Some(Action::TestFood));
-    assert_eq!(ui.hit(end - 30, 258), Some(Action::Auto(crate::solo::MODE)));
+    assert_eq!(ui.hit(end - 100, 258), None);
+    assert_eq!(ui.hit(end - 30, 258), None);
     ui.page = Some(1);
-    assert_eq!(ui.hit(end - 100, 258), Some(Action::Auto(1)));
+    assert_eq!(ui.hit(end - 100, 258), None);
     assert_eq!(
         ui.hit(end - 145, 122),
         Some(Action::PreviewSpot(Shop::Speed))
@@ -1626,7 +1752,7 @@ unsafe fn save_preview(pixels: *mut std::ffi::c_void, path: &std::ffi::OsStr, na
 #[test]
 fn native_lifting_panel_and_collapsed_bar() {
     use crate::strike::Panel;
-    let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+    let mut ui = Overlay::new(null_mut(), 800).unwrap();
     ui.startup = false;
     ui.animating = false;
     let preview = std::env::var_os("LIFT_UI_PREVIEW");

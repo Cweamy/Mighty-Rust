@@ -26,6 +26,7 @@ pub struct Config {
     pub low: u8,
     pub high: u8,
     pub key: u16,
+    pub stop_key: Option<u16>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -34,6 +35,7 @@ impl Default for Config {
             low: 30,
             high: 80,
             key: 0xc0,
+            stop_key: Some(0x20),
         }
     }
 }
@@ -70,6 +72,11 @@ impl Config {
             low,
             high,
             key,
+            stop_key: match tokens.next() {
+                Some("any") => None,
+                Some(k) if k.parse().is_ok_and(Self::can_stop) => k.parse().ok(),
+                _ => Self::default().stop_key,
+            },
             enabled: std::array::from_fn(|i| mask & (1 << i) != 0),
         })
     }
@@ -79,7 +86,29 @@ impl Config {
             .iter()
             .enumerate()
             .fold(0u8, |mask, (i, &on)| mask | ((on as u8) << i));
-        format!("{} {} {} {}", self.low, self.high, self.key, mask)
+        format!(
+            "{} {} {} {} {}",
+            self.low,
+            self.high,
+            self.key,
+            mask,
+            self.stop_key
+                .map_or_else(|| "any".into(), |k| k.to_string())
+        )
+    }
+    pub fn can_stop(k: u16) -> bool {
+        allowed(k) || matches!(k,0x30..=0x39|0x70..=0x87|0x2d|0x2e|0x24|0x23)
+    }
+    pub fn stop_name(&self) -> String {
+        match self.stop_key {
+            None => "Any key".into(),
+            Some(k @ 0x70..=0x87) => format!("F{}", k - 0x6f),
+            Some(0x2d) => "Insert".into(),
+            Some(0x2e) => "Delete".into(),
+            Some(0x24) => "Home".into(),
+            Some(0x23) => "End".into(),
+            Some(key) => Self { key, ..*self }.key_name(),
+        }
     }
     pub fn key_name(&self) -> String {
         match self.key {
@@ -640,7 +669,8 @@ impl AutoEat {
             self.interrupt();
         }
         if let Some(input) = &mut self.input {
-            let aiming = protected && input.aiming_drag();
+            // The inventory can compact after aiming in any training mode.
+            let aiming = input.aiming_drag();
             // Native failures (including a moved cursor) are never stale scans.
             let mut stale = false;
             let result = if aiming {
@@ -661,8 +691,10 @@ impl AutoEat {
                         let Some(f) = windows::capture(game) else {
                             return false;
                         };
-                        let valid = f.refill_valid(i, *key, from, to);
-                        if !supplement::safe(&f) || now.elapsed() > Duration::from_millis(100) {
+                        let valid = f.refill_valid(i, protected, *key, from, to);
+                        if (protected && !supplement::safe(&f))
+                            || now.elapsed() > Duration::from_millis(100)
+                        {
                             return false;
                         }
                         stale = !valid;
@@ -750,7 +782,7 @@ impl AutoEat {
             command => {
                 self.input = match command {
                     Command::Key(code) => windows::Pending::key(game, code),
-                    Command::Drag(a, b) => windows::Pending::mouse(game, a, Some(b)),
+                    Command::Drag(a, b) => windows::Pending::drag(game, a, b),
                     Command::Eat | Command::CountAndEat => {
                         windows::MealCursor::click(game, &mut self.meal_cursor)
                     }
@@ -1325,6 +1357,14 @@ mod tests {
             ..Default::default()
         };
         cfg.enabled[1] = true;
+        assert_eq!(cfg.stop_name(), "Space");
+        for raw in ["30 80 192 127", "30 80 192 127 0"] {
+            assert_eq!(Config::parse(raw).unwrap().stop_name(), "Space");
+        }
+        cfg.stop_key = None;
+        assert_eq!(Config::parse(&cfg.encode()).unwrap().stop_name(), "Any key");
+        cfg.stop_key = Some(0x77);
+        assert_eq!(Config::parse(&cfg.encode()).unwrap().stop_name(), "F8");
         let copy = Config::parse(&cfg.encode()).unwrap();
         assert_eq!(copy.key_name(), "'");
         assert_eq!(copy.enabled, cfg.enabled);

@@ -248,19 +248,25 @@ impl Frame {
         if start == 15 {
             return None;
         }
-        [(12, &X12[..]), (8, &X8[..])]
-            .into_iter()
-            .find_map(|(size, pattern)| {
-                (bitmap[start..]
-                    .iter()
-                    .enumerate()
-                    .map(|(j, row)| {
-                        ((row >> shift) ^ pattern.get(j).copied().unwrap_or(0)).count_ones()
-                    })
-                    .sum::<u32>()
-                    <= 6)
-                    .then_some(size)
-            })
+        // A six can differ from an eight by just the upper-right stroke.
+        // Require the entire quantity for single-digit refills, including
+        // the final row. The hotbar itself may contain partially eaten food.
+        for row in &mut bitmap {
+            *row >>= shift;
+        }
+        let ink = &bitmap[start..];
+        if ink.starts_with(&X8) && ink[X8.len()..].iter().all(|&row| row == 0) {
+            return Some(8);
+        }
+        if ink.len() < X12.len() {
+            return None;
+        }
+        let diff = ink
+            .iter()
+            .enumerate()
+            .map(|(j, row)| (*row ^ X12.get(j).copied().unwrap_or(0)).count_ones())
+            .sum::<u32>();
+        (diff <= 6).then_some(12)
     }
     pub fn hotbar_view(&self) -> View {
         let mut slots = self.hotbar();
@@ -293,12 +299,21 @@ impl Frame {
         }
     }
     // After cursor aim recheck only the source and numbered destination.
-    pub(super) fn refill_valid(&self, mode: usize, key: usize, from: Point, to: Point) -> bool {
+    pub(super) fn refill_valid(
+        &self,
+        mode: usize,
+        protected: bool,
+        key: usize,
+        from: Point,
+        to: Point,
+    ) -> bool {
         let mut v = self.hotbar_view();
         if !v.inventory {
             return false;
         }
-        v.reserve(super::food_start(mode, true));
+        if protected {
+            v.reserve(super::food_start(mode, true));
+        }
         v.destination(mode)
             .is_some_and(|i| i == key && v.slots[i].center == to && self.slot_key(to.0) == Some(i))
             && self.stack_at(from.0, from.1).is_some()
@@ -338,6 +353,26 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refill_rejects_six_and_incomplete_eight() {
+        // x6 from the supplied Chicken Fries tile and the inventory x8.
+        let six = [0xf00, 0xb80, 0x99, 0xfcf, 0x19ce, 0x18ce, 0xd9b, 0x719];
+        let eight = [0xf00, 0x980, 0x19b2, 0xf9e, 0x198c, 0x188c, 0x199e, 0xf33];
+        let mut ambiguous = eight;
+        ambiguous[2] &= !0x1800;
+        for (rows, expected) in [(six, None), (ambiguous, None), (eight, Some(8))] {
+            let mut f = Frame(vec![0; WIDTH * HEIGHT]);
+            for (j, row) in rows.iter().enumerate() {
+                for x in 0..13 {
+                    if row & (1 << x) != 0 {
+                        f.0[(205 + j) * WIDTH + 430 + x] = 0xf8ad14;
+                    }
+                }
+            }
+            assert_eq!(f.stack_at(436, 190), expected);
+        }
+    }
+
     fn sparse(keys: &[usize]) -> Frame {
         let mut f = Frame(vec![0; WIDTH * HEIGHT]);
         for (i, &key) in keys.iter().enumerate() {
@@ -440,6 +475,13 @@ mod tests {
                 assert_eq!(view.destination(1), Some(2));
                 assert_eq!(view.stacks.len(), 8);
                 assert!(view.stacks.iter().all(|(x, _)| *x < 490));
+                let target = view.slots[1].center;
+                assert!(frame.refill_valid(0, false, 1, (436, 190), target));
+                let mut changed = Frame(frame.0.clone());
+                for y in 201..216 {
+                    changed.0[y * WIDTH + 424..y * WIDTH + 448].fill(0x242424);
+                }
+                assert!(!changed.refill_valid(0, false, 1, (436, 190), target));
                 // Project the supplied x12 label onto the second empty hotbar cell.
                 let mut moved = frame;
                 for y in 0..11 {

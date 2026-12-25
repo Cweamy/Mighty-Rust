@@ -1,3 +1,18 @@
+#[path = "marker.rs"]
+mod marker;
+fn font_read(img: &RgbImage, x: u32, y: u32) -> Option<String> {
+    let cols: [[u8; 6]; 42] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let [r, g, b] = img.get_pixel(x + i as u32, y + j as u32).0.map(i32::from);
+            if r >= 45 && (5 * g - 4 * r).abs() < 55 && (25 * b - 18 * r).abs() < 280 {
+                r as u8
+            } else {
+                0
+            }
+        })
+    });
+    marker::read(&cols)
+}
 use crate::eat::vision::Frame;
 use image::{
     ImageFormat, RgbImage,
@@ -81,48 +96,23 @@ fn parse_reading(raw: &str) -> Option<String> {
 // Six-bit column masks measured from the user's HUD. The same glyph
 // can have different antialiasing depending on the subpixel position.
 
-fn split(cols: &[u8]) -> Vec<&[u8]> {
-    let mut parts = Vec::new();
-    for glyph in cols.split(|v| *v == 0).filter(|g| !g.is_empty()) {
-        // Tight layouts often leave no blank pixel between the final digit
-        // and the percent sign. Split only an identifiable suffix.
-        if glyph.len() > 5
-            && builtin(glyph) != Some('%')
-            && let Some(cut) = (1..glyph.len()).find(|&i| builtin(&glyph[i..]) == Some('%'))
-        {
-            let before = &glyph[..cut];
-            if builtin(before).is_none()
-                && let Some(i) = (1..before.len())
-                    .find(|&i| builtin(&before[..i]).is_some() && builtin(&before[i..]).is_some())
-            {
-                parts.push(&before[..i]);
-                parts.push(&before[i..]);
-            } else {
-                parts.push(before);
-            }
-            parts.push(&glyph[cut..]);
-        } else if glyph.len() > 1 && glyph.last() == Some(&32) {
-            parts.push(&glyph[..glyph.len() - 1]);
-            parts.push(&glyph[glyph.len() - 1..]);
-        } else {
-            parts.push(glyph);
-        }
-    }
-    parts
-}
 fn builtin(glyph: &[u8]) -> Option<char> {
     Some(match glyph {
         [48, 44, 38, 39, 60] | [56, 36, 38, 62, 24] => '0',
         [48, 30] | [48, 14] | [63] => '1',
-        [16, 59, 63, 55, 18] | [48, 59, 63, 54, 16] | [49, 59, 63, 54, 48] => '2',
+        [16, 59, 63, 55, 18]
+        | [48, 59, 63, 54, 16]
+        | [49, 59, 63, 54, 48]
+        | [59, 61, 55, 18 | 50, 48] => '2',
         [35, 47, 63, 27] | [39, 47, 31] | [39, 47, 63] => '3',
         [60, 27, 25] => '6',
-        [30, 61, 22, 3] => '8',
+        [30 | 63, 61, 22, 3] => '8',
         [9, 57, 15, 12] => '7',
-        [4, 60, 6, 4] | [6, 28, 14, 4] => '4',
+        [4, 60, 6, 4] | [6, 28, 14, 4] | [6, 4, 60, 7] => '4',
         [32] => '.',
         [32, 19, 44, 50, 3]
         | [50, 11, 52, 50]
+        | [50, 11, 52, 58, 1]
         | [34, 27, 44, 54]
         | [19, 11, 52, 18]
         | [34, 27, 44, 54, 3]
@@ -130,12 +120,38 @@ fn builtin(glyph: &[u8]) -> Option<char> {
         _ => return None,
     })
 }
+// The game can draw adjacent digits, the decimal point and the percent
+// sign without a blank column. Try complete glyphs at every boundary and
+// only accept a single valid interpretation of the entire reading.
 fn read_columns(cols: &[u8]) -> Option<String> {
-    let out = split(cols)
-        .into_iter()
-        .map(builtin)
-        .collect::<Option<String>>()?;
-    parse_reading(&out)
+    fn decode(mut cols: &[u8], text: &mut String, result: &mut Option<String>) -> Option<()> {
+        while let [0, rest @ ..] = cols {
+            cols = rest;
+        }
+        if cols.is_empty() {
+            if let Some(value) = parse_reading(text) {
+                if result.as_ref().is_some_and(|old| old != &value) {
+                    return None;
+                }
+                *result = Some(value);
+            }
+            return Some(());
+        }
+        if text.len() >= 7 || text.ends_with('%') {
+            return Some(());
+        }
+        for n in 1..=cols.len().min(5) {
+            if let Some(ch) = builtin(&cols[..n]) {
+                text.push(ch);
+                decode(&cols[n..], text, result)?;
+                text.pop();
+            }
+        }
+        Some(())
+    }
+    let mut result = None;
+    decode(cols, &mut String::with_capacity(7), &mut result)?;
+    result
 }
 fn columns(img: &RgbImage, x: u32, y: u32) -> [u8; 42] {
     std::array::from_fn(|i| {
@@ -156,6 +172,9 @@ fn recognize(img: &RgbImage, x: u32, y: u32) -> Option<String> {
         }
     }
     if let Some(value) = read_columns(&cols) {
+        return Some(value);
+    }
+    if let Some(value) = font_read(img, x, y) {
         return Some(value);
     }
     // Recover a single antialiasing pixel only if all matches agree.
@@ -307,6 +326,40 @@ mod tests {
             assert_eq!(shot.reading.as_deref(), Some(expected));
         }
     }
+    #[test]
+    fn touching_digits_and_decimal_point() {
+        for edge in [18, 50] {
+            let cols = [
+                0, 59, 61, 55, edge, 48, 32, 0, 63, 61, 22, 3, 6, 4, 60, 7, 0, 50, 11, 52, 58, 1,
+            ];
+            assert_eq!(read_columns(&cols).as_deref(), Some("2.84%"));
+            assert_eq!(read_columns(&cols[..16]), None);
+        }
+        // A small dot between a pair of digits must not disappear.
+        assert_eq!(
+            read_columns(&[63, 32, 63, 63, 50, 11, 52, 50]).as_deref(),
+            Some("1.11%")
+        );
+    }
+
+    #[test]
+    #[ignore = "Local client screenshot and HUD crop"]
+    fn startup_samples() {
+        for (name, left, top, x, y) in [("client", 1, 31, 0, 0), ("hud", 0, 0, 232, 77)] {
+            let img = image::open(format!("target/fatigue-{name}.png"))
+                .unwrap()
+                .into_rgb8();
+            let mut frame = Frame(vec![0; 800 * 599]);
+            for (i, j, p) in img.enumerate_pixels() {
+                if i >= left && j >= top && i - left + x < 800 && j - top + y < 599 {
+                    frame.0[((j - top + y) * 800 + i - left + x) as usize] =
+                        u32::from_be_bytes([0, p[0], p[1], p[2]]);
+                }
+            }
+            assert_eq!(read_frame(frame), Some(284), "{name}");
+        }
+    }
+
     #[test]
     fn rejects_uncertain_text() {
         assert_eq!(

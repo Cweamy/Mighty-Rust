@@ -21,16 +21,101 @@ pub fn ready(game: HWND) -> bool {
             && IsIconic(game) == 0
             && is_player(game)
             && [
-                VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON,
+                VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON,
             ]
             .iter()
             .all(|&v| GetAsyncKeyState(v as i32) >= 0)
     }
 }
 pub(crate) const MACRO_INPUT: usize = 0x434d4143;
-pub(crate) fn send(input: INPUT) -> bool {
-    unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) == 1 }
+// Track only keyboard events successfully submitted by this macro thread.
+// A rejected key-up remains pending for the next stop/idle cleanup pass.
+#[derive(Default)]
+struct HeldKeys(Vec<KEYBDINPUT>);
+impl HeldKeys {
+    fn record(&mut self, events: &[INPUT]) {
+        for event in events {
+            if event.r#type != INPUT_KEYBOARD {
+                continue;
+            }
+            let k = unsafe { event.Anonymous.ki };
+            if k.dwExtraInfo != MACRO_INPUT {
+                continue;
+            }
+            self.0.retain(|old| {
+                old.wScan != k.wScan
+                    || old.wVk != k.wVk
+                    || (old.dwFlags ^ k.dwFlags) & KEYEVENTF_EXTENDEDKEY != 0
+            });
+            if k.dwFlags & KEYEVENTF_KEYUP == 0 {
+                self.0.push(k);
+            }
+        }
+    }
+    fn releases(&self) -> Vec<INPUT> {
+        self.0
+            .iter()
+            .rev()
+            .map(|k| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        dwFlags: k.dwFlags | KEYEVENTF_KEYUP,
+                        ..*k
+                    },
+                },
+            })
+            .collect()
+    }
 }
+thread_local! {static HELD:std::cell::RefCell<HeldKeys>=Default::default();}
+pub(crate) fn send_batch(events: &[INPUT]) -> u32 {
+    let n = unsafe {
+        SendInput(
+            events.len() as u32,
+            events.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    HELD.with(|held| held.borrow_mut().record(&events[..n as usize]));
+    n
+}
+pub(crate) fn release_held_keys() {
+    let ups = HELD.with(|keys| keys.borrow().releases());
+    if !ups.is_empty() {
+        send_batch(&ups);
+    }
+}
+pub(crate) fn send(input: INPUT) -> bool {
+    send_batch(&[input]) == 1
+}
+
+#[test]
+fn stop_releases_only_outstanding_macro_keys_and_retries_partial_release() {
+    let mut keys = HeldKeys::default();
+    let pair = [
+        crate::combat::movement_input(VK_S, true),
+        crate::combat::movement_input(VK_W, true),
+    ];
+    keys.record(&pair[..1]);
+    let ups = keys.releases();
+    assert_eq!(ups.len(), 1);
+    let s = unsafe { ups[0].Anonymous.ki };
+    assert_eq!(s.wScan, unsafe { pair[0].Anonymous.ki.wScan });
+    assert_ne!(s.dwFlags & KEYEVENTF_KEYUP, 0);
+    keys.record(&pair);
+    keys.record(&[
+        crate::combat::movement_input(VK_Q, true),
+        crate::combat::movement_input(VK_Q, false),
+    ]);
+    let ups = keys.releases();
+    assert_eq!(ups.len(), 2);
+    keys.record(&ups[..1]);
+    assert_eq!(keys.releases().len(), 1);
+    keys.record(&ups[1..]);
+    assert!(keys.releases().is_empty());
+}
+
 use std::time::Instant;
 
 fn key_event(scan: u16, flags: u32) -> INPUT {
@@ -121,14 +206,14 @@ fn move_drag(point: POINT) -> bool {
 enum Buy {
     Preview,
     Tool,
-    Station,
+    Button,
 }
 impl Buy {
     fn nudge(self) -> Duration {
-        Duration::from_millis(if self == Self::Station { 6 } else { 40 })
+        Duration::from_millis(if self == Self::Button { 6 } else { 40 })
     }
     fn settle(self) -> Duration {
-        Duration::from_millis(if self == Self::Station { 14 } else { 80 })
+        Duration::from_millis(if self == Self::Button { 14 } else { 80 })
     }
 }
 enum Step {
@@ -274,7 +359,10 @@ impl Pending {
             to: None,
         })
     }
-    pub fn mouse(game: HWND, start: Point, end: Option<Point>) -> Option<Self> {
+    pub(super) fn drag(game: HWND, from: Point, to: Point) -> Option<Self> {
+        Self::mouse(game, from, Some(to))
+    }
+    fn mouse(game: HWND, start: Point, end: Option<Point>) -> Option<Self> {
         if !ready(game) {
             return None;
         }
@@ -310,13 +398,13 @@ impl Pending {
             })
         }
     }
-    pub(crate) fn aiming_at_station(&self) -> bool {
+    pub(crate) fn aiming_at_button(&self) -> bool {
         matches!(
             self.step,
-            Step::NudgeBuy(Buy::Station)
-                | Step::ReturnBuy(Buy::Station)
+            Step::NudgeBuy(Buy::Button)
+                | Step::ReturnBuy(Buy::Button)
                 | Step::AimBuy {
-                    kind: Buy::Station,
+                    kind: Buy::Button,
                     ..
                 }
         )
@@ -337,8 +425,10 @@ impl Pending {
     pub fn buy(game: HWND, spot: Point, preview: bool) -> Option<Self> {
         Self::aim_purchase(game, spot, if preview { Buy::Preview } else { Buy::Tool })
     }
-    pub fn station(game: HWND, spot: Point) -> Option<Self> {
-        Self::aim_purchase(game, spot, Buy::Station)
+    // Fixed UI targets use the weight selector's move, nudge, return,
+    // refresh and settle before sending a 22 ms left click.
+    pub(crate) fn button(game: HWND, spot: Point) -> Option<Self> {
+        Self::aim_purchase(game, spot, Buy::Button)
     }
     fn aim_purchase(game: HWND, spot: Point, kind: Buy) -> Option<Self> {
         let mut p = Self::mouse(game, spot, None)?;
@@ -462,7 +552,7 @@ impl Pending {
                         if !send(mouse_event(MOUSEEVENTF_LEFTDOWN)) {
                             return Some(false);
                         }
-                        if kind == Buy::Station {
+                        if kind == Buy::Button {
                             // The hand or a moving target can appear next. Leave the
                             // pointer on the row and release without a restore delay.
                             self.step = Step::PunchUp(MOUSEEVENTF_LEFTUP);
@@ -577,9 +667,9 @@ fn drag_checks_only_apply_before_press_and_never_to_release() {
 }
 
 #[test]
-fn only_station_selection_uses_the_short_aim_sequence() {
+fn fixed_buttons_use_the_weight_selector_aim_sequence() {
     let aim = |b: Buy| (3 * b.nudge() + b.settle()).as_millis();
-    assert_eq!(aim(Buy::Station), 32);
+    assert_eq!(aim(Buy::Button), 32);
     assert_eq!(aim(Buy::Tool), 200);
     assert_eq!(aim(Buy::Preview), 200);
 }

@@ -5,6 +5,19 @@ use std::{
 };
 use windows_sys::Win32::Foundation::HWND;
 
+// Missing frames break a pair. Stop as soon as two consecutive reads agree.
+fn settled_reading(startup: bool, frames: impl Iterator<Item = Option<u32>>) -> Option<u32> {
+    let mut last = None;
+    let attempts = if startup { 24 } else { 4 };
+    for next in frames.take(attempts) {
+        if next.is_some() && next == last {
+            return next;
+        }
+        last = next;
+    }
+    None
+}
+
 #[derive(Default)]
 pub(crate) struct Live {
     pub value: Option<u32>,
@@ -20,6 +33,9 @@ impl Live {
     }
     pub fn after_unit(&mut self) {
         self.completed += 1;
+        self.recheck();
+    }
+    pub fn recheck(&mut self) {
         self.pending = Some(Instant::now() + Duration::from_millis(160));
     }
     pub fn waiting(&self) -> bool {
@@ -56,17 +72,32 @@ impl Live {
             return Some(self.accept(reading));
         }
         let hwnd = game as usize;
+        let startup = self.value.is_none();
         self.job = Some(thread::spawn(move || {
-            let mut last = None;
-            for _ in 0..4 {
-                let next = crate::eat::windows::capture(hwnd as HWND).and_then(read_frame);
-                if next.is_some() && next == last {
-                    return next;
+            // The overlay may still be collapsing over the HUD at startup.
+            let frames = (0..).map_while(|attempt| {
+                if attempt > 0 {
+                    thread::sleep(Duration::from_millis(60));
                 }
-                last = next;
-                thread::sleep(Duration::from_millis(60));
-            }
-            None
+                if at.elapsed() >= Duration::from_secs(4) {
+                    return None;
+                }
+                // An invitation overlaps the digits. Let the UI dismiss it;
+                // never use those frames as fatigue samples.
+                loop {
+                    let Some(frame) = crate::eat::windows::capture(hwnd as HWND) else {
+                        return Some(None);
+                    };
+                    if !super::invite::visible(&frame) {
+                        return Some(read_frame(frame));
+                    }
+                    if at.elapsed() >= Duration::from_secs(3) {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(60));
+                }
+            });
+            settled_reading(startup, frames)
         }));
         None
     }
@@ -88,6 +119,24 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_waits_for_a_matching_pair_after_hidden_frames() {
+        let frames = [
+            None,
+            None,
+            None,
+            None,
+            Some(284),
+            None,
+            Some(285),
+            Some(284),
+            Some(284),
+        ];
+        assert_eq!(settled_reading(true, frames.into_iter()), Some(284));
+        assert_eq!(settled_reading(false, frames.into_iter()), None);
+        assert_eq!(settled_reading(true, std::iter::repeat(None)), None);
+    }
+
     #[test]
     fn gain_requires_known_readings_positive_progress_and_completed_units() {
         for (start, value, completed, expected) in [
@@ -123,6 +172,8 @@ mod tests {
     }
 }
 
+// Stop at the first no-gain checkpoint (formerly the 1/3 warning).
+pub(crate) const BAG_CHECK_SETS: u32 = 7;
 #[derive(Default)]
 pub struct BagCheck {
     baseline: Option<[u8; 42]>,
@@ -162,14 +213,7 @@ impl BagCheck {
         self.missed = 0;
     }
     pub fn stalled(&self) -> bool {
-        self.sets >= 17
-    }
-    pub fn warning(&self) -> Option<u32> {
-        match self.sets {
-            7..=11 => Some(1),
-            12.. => Some(2),
-            _ => None,
-        }
+        self.sets >= BAG_CHECK_SETS
     }
     pub fn finished(&mut self) -> Result<(), &'static str> {
         if !self.sampled && self.attempted {
@@ -187,17 +231,40 @@ impl BagCheck {
 #[test]
 fn bag_check_resets_on_change_and_ignores_missing_frames() {
     let mut b = BagCheck::default();
-    for _ in 0..13 {
+    b.record([3; 42]);
+    b.finished().unwrap();
+    for _ in 0..6 {
         b.record([3; 42]);
         b.finished().unwrap();
     }
-    assert_eq!(b.warning(), Some(2));
+    assert!(!b.stalled());
+    b.attempted = true;
+    b.finished().unwrap();
+    assert!(!b.stalled());
     b.record([7; 42]);
-    assert_eq!(b.warning(), None);
-    for _ in 0..16 {
+    b.finished().unwrap();
+    for n in 1..=7 {
         b.record([7; 42]);
+        assert_eq!(b.stalled(), n == 7);
         b.finished().unwrap();
     }
-    b.record([7; 42]);
-    assert!(b.stalled());
+}
+#[test]
+#[ignore = "read-only live Roblox fatigue check at 800x599"]
+fn live_fatigue_startup() {
+    unsafe {
+        crate::SetThreadDpiAwarenessContext(crate::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let game = crate::find_player();
+    assert!(!game.is_null());
+    let mut live = Live::default();
+    live.begin();
+    loop {
+        if let Some(result) = live.poll(game) {
+            result.unwrap();
+            println!("Stable fatigue {}", live.display());
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
 }

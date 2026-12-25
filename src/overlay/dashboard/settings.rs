@@ -108,6 +108,19 @@ fn controls(ui: &Overlay, mut put: impl FnMut(i32, i32, i32, Action, Style)) {
         put(R - 207, 51, 65, ResetKey, Button("Reset"));
     }
     put(R - 134, 51, 122, Bind, Field);
+    if ui.eat.config.stop_key != crate::eat::Config::default().stop_key {
+        put(R - 207, 91, 65, StopReset, Button("Reset"));
+    }
+    put(R - 134, 91, 122, StopBind, Field);
+    if ui.eat.config.enabled[crate::solo::MODE] {
+        put(
+            MID - 70,
+            FOOD + 119,
+            140,
+            TestFood,
+            Button("Test food (Solo)"),
+        );
+    }
     food_row(ui, R, FOOD + 49, false, &mut put);
     food_row(ui, R, FOOD + 85, true, &mut put);
     for n in 0..8 {
@@ -400,6 +413,9 @@ fn help(ui: &Overlay) -> &str {
             ui.replay.message
         };
     }
+    if ui.stop_binding {
+        return "Press a key. Backspace selects Any key. Esc cancels.";
+    }
     if ui.eat.binding {
         return "Press the key that opens your inventory. Esc cancels.";
     }
@@ -409,7 +425,12 @@ fn help(ui: &Overlay) -> &str {
     if ui.hot == Some(ShowUpdates) || ui.scrolling.offset >= UPDATES - 80 {
         return "Checks contact GitHub without sending your settings.";
     }
+    if ui.food_report && !ui.solo.message.is_empty() {
+        return &ui.solo.message;
+    }
     let group = match ui.hot {
+        Some(TestFood) => return "Run one food test using Solo Durability slots 2–0.",
+        Some(StopBind | StopReset) => return "Esc always stops training. Reset restores Space.",
         Some(Bind | ResetKey) => return "Use the same inventory key as Roblox.",
         Some(EscapeToggle) => return "Run when under attack and below the chosen HP.",
         Some(Power(_)) => return "Increase turn power for lower mouse sensitivity.",
@@ -420,7 +441,7 @@ fn help(ui: &Overlay) -> &str {
         Some(LogMode(Critical::Stop)) => {
             return "Stop training at critical HP and leave Roblox open.";
         }
-        Some(CombatTest(_)) => return "Runs live in Roblox. Press any key to stop.",
+        Some(CombatTest(_)) => return "Runs live in Roblox. Press Esc to stop.",
         Some(
             AutoAll
             | Auto(_)
@@ -506,7 +527,6 @@ pub(super) unsafe fn draw(ui: &Overlay, dc: HDC) {
         card(31, 80, &[40]);
         text(dc, X + 12, y(51), "Inventory key", 14, TEXT);
         text(dc, X + 12, y(91), "Stop training", 14, TEXT);
-        right(dc, R - 14, y(91), "Any key", 14, MUTED);
     }
     if y(FOOD) < BOTTOM && y(COMBAT) > TOP {
         heading(FOOD + 15, 11, "Auto Eat");
@@ -777,7 +797,7 @@ mod tests {
     #[test]
     fn update_consent_and_x_press_use_the_visible_controls() {
         use updates::Command;
-        let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+        let mut ui = Overlay::new(null_mut(), 800).unwrap();
         ui.open = true;
         ui.animating = false;
         ui.startup = false;
@@ -826,7 +846,7 @@ mod tests {
     #[test]
     fn releasing_close_outside_during_load_offers_retry_and_manual_check() {
         use updates::Command;
-        let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+        let mut ui = Overlay::new(null_mut(), 800).unwrap();
         ui.open = true;
         ui.animating = false;
         ui.startup = false;
@@ -852,7 +872,7 @@ mod tests {
 
     #[test]
     fn settings_match_hitboxes_at_all_scroll_positions() {
-        let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+        let mut ui = Overlay::new(null_mut(), 800).unwrap();
         ui.open = true;
         ui.animating = false;
         ui.startup = false;

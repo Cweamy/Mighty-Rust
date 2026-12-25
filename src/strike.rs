@@ -426,7 +426,6 @@ const M1_CLICK_MS: u32 = 50;
 enum RunStep {
     #[default]
     Start,
-    Tap,
     Gap,
     Hold,
 }
@@ -445,48 +444,47 @@ impl Warmup {
         run.target = if refills >= 2 { 50 } else { 70 };
         run
     }
-    fn keys(&mut self, desired: [bool; 2], send: &mut impl FnMut(u16, bool) -> bool) -> bool {
-        let mut ok = true;
-        // Press S immediately before the second W in the same timer tick.
-        // Neither direction should be held alone during the double-tap gap.
-        for (i, key) in [(1, VK_S), (0, VK_W)] {
-            if self.held[i] != desired[i] {
-                if send(key, desired[i]) {
-                    self.held[i] = desired[i];
-                } else {
-                    ok = false;
-                }
-            }
+    fn batch(
+        &mut self,
+        events: [(u16, bool); 2],
+        send: &mut impl FnMut([(u16, bool); 2]) -> u32,
+    ) -> Result<(), ()> {
+        let sent = send(events);
+        // Track partial sends so Drop releases only keys we actually pressed.
+        for (key, down) in events.into_iter().take(sent as usize) {
+            self.held[usize::from(key == VK_S)] = down;
         }
-        ok
+        (sent == 2).then_some(()).ok_or(())
+    }
+    fn release_keys(&mut self, send: &mut impl FnMut([(u16, bool); 2]) -> u32) -> Result<(), ()> {
+        if self.held == [true, true] {
+            self.batch([(VK_S, false), (VK_W, false)], send)?;
+        }
+        Ok(())
     }
     // Return the time to the next sample, or None when ready for the first M1.
     fn advance(
         &mut self,
         now: Instant,
         px: u8,
-        mut send: impl FnMut(u16, bool) -> bool,
+        mut send: impl FnMut([(u16, bool); 2]) -> u32,
     ) -> Result<Option<u64>, ()> {
         self.percent = px as u16 * 100 / 232;
         if px as u16 * 100 <= self.target * 232 {
-            return self
-                .keys([false, false], &mut send)
-                .then_some(None)
-                .ok_or(());
+            self.release_keys(&mut send)?;
+            return Ok(None);
         }
-        let (keys, delay) = match self.step {
+        match self.step {
             RunStep::Start => {
-                self.step = RunStep::Tap;
-                ([true, false], 12)
-            }
-            RunStep::Tap => {
+                self.batch([(VK_W, true), (VK_W, false)], &mut send)?;
                 self.step = RunStep::Gap;
-                ([false, false], 50)
+                Ok(Some(100))
             }
             RunStep::Gap => {
+                self.batch([(VK_S, true), (VK_W, true)], &mut send)?;
                 self.step = RunStep::Hold;
                 self.progress = Some((now, px));
-                ([true, true], 100)
+                Ok(Some(100))
             }
             RunStep::Hold => {
                 let (at, base) = self.progress.unwrap();
@@ -495,20 +493,21 @@ impl Warmup {
                 } else if now.duration_since(at) >= SPRINT_START_GRACE {
                     self.retries += 1;
                     self.step = RunStep::Start;
-                    return self
-                        .keys([false, false], &mut send)
-                        .then_some(Some(200))
-                        .ok_or(());
+                    self.release_keys(&mut send)?;
+                    return Ok(Some(200));
                 }
-                return Ok(Some(100));
+                Ok(Some(100))
             }
-        };
-        self.keys(keys, &mut send).then_some(Some(delay)).ok_or(())
+        }
     }
 }
 impl Drop for Warmup {
     fn drop(&mut self) {
-        self.keys([false, false], &mut crate::combat::movement_key);
+        for (i, key) in [(1, VK_S), (0, VK_W)] {
+            if self.held[i] {
+                crate::combat::movement_key(key, false);
+            }
+        }
     }
 }
 
@@ -993,6 +992,7 @@ impl Strike {
         self.clicks = 0;
     }
     fn retry_m1_check(&mut self, now: Instant) {
+        debug_assert!(self.checking);
         // A fresh combo keeps the measured gaps from the same attempt.
         self.default_trial = self.retry;
         self.retry = true;
@@ -1111,10 +1111,15 @@ impl Strike {
                 self.continue_m1(now);
             } else if self.phase == Phase::Heavy && self.retry {
                 self.stop("M2 unverified twice");
-            } else if self.retry && self.phase != Phase::Heavy {
-                // No credit for an uncertain set. Give the player one clean
-                // default-speed M1 burst to watch, then return to the panel.
-                self.retry_m1_check(now);
+            } else if self.retry && self.training() {
+                // Keep Auto on the saved timings. An uncertain set earns no
+                // credit, but repeated misses must not bypass the fatigue limit.
+                if self.tracking() {
+                    self.live.recheck();
+                }
+                self.continue_m1(now);
+            } else if self.retry {
+                self.stop("M1 unverified twice. Run Auto Check before the fatigue test.");
             } else {
                 self.retry = true;
                 self.drops = 0;
@@ -1371,7 +1376,10 @@ impl Strike {
             {
                 self.bag.observe(img);
                 if self.bag.stalled() {
-                    self.stop("No fatigue gain for 17 sets. Check the bag.");
+                    self.stop(&format!(
+                        "No fatigue gain for {} sets. Check the bag.",
+                        crate::overlay::fatigue::BAG_CHECK_SETS
+                    ));
                     return;
                 }
             }
@@ -1388,7 +1396,10 @@ impl Strike {
                     self.stop("Release movement keys and retry");
                     return;
                 }
-                match run.advance(Instant::now(), px, crate::combat::movement_key) {
+                match run.advance(Instant::now(), px, |events| {
+                    let pair = events.map(|(key, down)| crate::combat::movement_input(key, down));
+                    crate::eat::windows::send_batch(&pair)
+                }) {
                     Ok(Some(ms)) => self.next = Some(Instant::now() + Duration::from_millis(ms)),
                     Ok(None) => {
                         self.warmup = None;
@@ -1601,22 +1612,20 @@ mod tests {
         let start = Instant::now();
         let mut events = Vec::new();
         for (ms, px, delay) in [
-            (0, 232, Some(12)),
-            (16, 232, Some(50)),
-            (80, 232, Some(100)),
+            (0, 232, Some(100)),
+            (100, 232, Some(100)),
             (1280, 232, Some(100)),
-            (3079, 232, Some(100)),
-            (3080, 232, Some(200)),
-            (3280, 232, Some(12)),
-            (3296, 232, Some(50)),
-            (3360, 232, Some(100)),
+            (3099, 232, Some(100)),
+            (3100, 232, Some(200)),
+            (3300, 232, Some(100)),
+            (3400, 232, Some(100)),
             (6000, 200, Some(100)),
             (6400, 180, Some(100)),
             (6600, 162, None),
         ] {
-            let result = run.advance(start + Duration::from_millis(ms), px, |key, down| {
-                events.push((key, down));
-                true
+            let result = run.advance(start + Duration::from_millis(ms), px, |pair| {
+                events.push(pair);
+                2
             });
             assert_eq!(result, Ok(delay));
             if run.step == RunStep::Gap {
@@ -1625,12 +1634,9 @@ mod tests {
         }
         assert_eq!(run.retries, 1);
         let sequence = [
-            (VK_W, true),
-            (VK_W, false),
-            (VK_S, true),
-            (VK_W, true),
-            (VK_S, false),
-            (VK_W, false),
+            [(VK_W, true), (VK_W, false)],
+            [(VK_S, true), (VK_W, true)],
+            [(VK_S, false), (VK_W, false)],
         ];
         assert_eq!(events, sequence.repeat(2));
         assert_eq!(run.held, [false, false]);
@@ -2139,28 +2145,35 @@ mod tests {
     }
 
     #[test]
-    fn repeated_misses_in_training_pause_for_confirmation_without_credit() {
+    fn only_auto_check_can_offer_default_timings() {
         for control in [Control::Auto, Control::FatigueTest] {
-            let mut s = setup();
-            s.settings.delay = 800;
-            s.settings.gaps = [200, 700];
-            s.act(control);
-            s.phase = Phase::Second;
-            for _ in 0..2 {
-                let start = s.next.unwrap();
-                s.begin(start, 220);
-                s.drops = 2;
-                s.finish(start + Duration::from_millis(1100));
+            for phase in [Phase::First, Phase::Second] {
+                let mut s = setup();
+                s.settings.delay = 800;
+                s.settings.gaps = [200, 700];
+                s.settings.tracking = true;
+                s.act(control);
+                assert!(read_fatigue(&mut s, Some(500)));
+                s.phase = phase;
+                for _ in 0..2 {
+                    let start = s.next.unwrap();
+                    s.begin(start, 220);
+                    s.drops = 2;
+                    s.finish(start + Duration::from_millis(1100));
+                }
+                assert!(!s.default_trial && !s.confirm_m1);
+                assert_eq!((s.delay(), s.gaps(), s.count()), (800, [200, 700], 0));
+                if control == Control::Auto {
+                    assert!(s.testing() && !s.retry);
+                    assert_eq!(s.phase, Phase::First);
+                    assert!(s.live.waiting());
+                    assert_eq!(s.live.completed, 0);
+                    assert!(read_fatigue(&mut s, Some(505)));
+                    assert_eq!(s.window_ms(), 800);
+                } else {
+                    assert!(!s.testing());
+                }
             }
-            assert!(s.default_trial);
-            assert_eq!(s.window_ms(), DEFAULT);
-            assert_eq!(s.phase, Phase::First);
-            let start = s.next.unwrap();
-            s.begin(start, 220);
-            s.finish(start + Duration::from_millis(1300));
-            assert!(!s.testing() && s.confirm_m1);
-            s.act(Control::ConfirmM1(false));
-            assert_eq!((s.delay(), s.gaps(), s.count()), (800, [200, 700], 0));
         }
     }
 

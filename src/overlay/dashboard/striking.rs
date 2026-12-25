@@ -101,7 +101,7 @@ pub(super) unsafe fn training_footer(ui: &Overlay, dc: HDC, l: i32, r: i32) {
     } else if s.tracking() && s.live.value.is_some() {
         format!("Fatigue {}", s.estimate())
     } else {
-        "Eating percentages apply to all modes.".into()
+        "Start Auto uses your saved punch timings.".into()
     };
     footer(dc, ui, l, r, &note, false);
 }

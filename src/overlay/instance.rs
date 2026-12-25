@@ -81,6 +81,7 @@ impl Overlay {
             && self.speed.edit.is_none()
             && self.prefs.editing.is_none()
             && !self.number.active()
+            && !self.stop_binding
             && !self.eat.binding
             && !self.replay.binding
             && !self.scrolling.dragging()
@@ -176,7 +177,7 @@ mod tests {
 
     #[test]
     fn launching_again_leaves_unfinished_settings_alone() {
-        let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+        let mut ui = Overlay::new(null_mut(), 800).unwrap();
         assert!(ui.idle_for_relaunch());
         ui.strike.edit = Some((0, "12".to_string()));
         assert!(!ui.idle_for_relaunch());
@@ -219,7 +220,7 @@ mod tests {
             null_mut(),
         );
         assert!(!hwnd.is_null());
-        let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+        let mut ui = Overlay::new(null_mut(), 800).unwrap();
         ui.solo.start(false);
         assert!(!ui.idle_for_relaunch());
         assert_ne!(SetTimer(hwnd, 1, 6000, None), 0);

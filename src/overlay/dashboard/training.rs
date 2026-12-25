@@ -1,59 +1,23 @@
-//! Mode-specific setup above the common Auto Eat controls and action area.
+//! Mode-specific setup and training actions.
 use super::widgets::*;
 use super::*;
 use sidebar::rounded;
 
-pub(super) fn food_hit(ui: &Overlay, end: i32, x: i32, y: i32) -> Option<Action> {
-    let mut action = None;
-    for (high, cy) in [(false, 299), (true, 336)] {
-        food_row(ui, end, cy, high, |a, center, w, act, style| {
-            if (a..a + w).contains(&x)
-                && (center - style.height() / 2..center + style.height() / 2).contains(&y)
-            {
-                action = Some(act);
-            }
-        });
-    }
-    action
-}
-unsafe fn food(ui: &Overlay, dc: HDC, l: i32, r: i32, i: usize) {
-    let on = ui.eat.config.enabled[i];
-    panel(dc, [l, 240, r - l, 116], &[38]);
-    paint_control(
-        dc,
-        ui,
-        [l, 259, r - l],
-        Action::Auto(i),
-        Style::Switch("Auto Eat", on),
-    );
-    let protected = match i {
-        0 => ui.strike.features()[1],
-        2 | 3 => ui.lift.options(i).protein,
-        _ => false,
+unsafe fn setup_notes(ui: &Overlay, dc: HDC, l: i32, r: i32, i: usize) {
+    let setup = match i {
+        0 if ui.strike.features()[1] => "Equip your style in slot 1 and Scalar in slot 2.",
+        0 => "Equip your style in slot 1 and face the punching bag.",
+        1 => "Equip your style in slot 1. Keep slot 2 free for the tool.",
+        4 => "Keep slot 1 free for Solo Durability.",
+        2 | 3 if ui.lift.options(i).protein => "Stand at the station with Protein in slot 1.",
+        2 | 3 => "Stand at the station and select a level above.",
+        _ => "Stand at the treadmill and select your level and pacing.",
     };
-    let slots = crate::eat::food_start(i, protected) + 1;
-    let base = if ui.hot == Some(Action::Auto(i)) {
-        HOVER
-    } else {
-        CARD
-    };
-    rounded(dc, [l + 85, 248, 80, 22], 5, base, 0x2d2a29);
-    label(dc, l + 125, 259, &format!("Slots {slots}–0"), 12, 0xcecccc);
-    if i == crate::solo::MODE && on {
-        paint_control(
-            dc,
-            ui,
-            [r - 150, 258, 88],
-            Action::TestFood,
-            Style::Button("Test food"),
-        );
-    }
-    for (high, cy) in [(false, 299), (true, 336)] {
-        food_labels(dc, l, cy, high);
-        food_row(ui, r, cy, high, |x, y, w, a, style| {
-            paint_control(dc, ui, [x, y, w], a, style)
-        });
-    }
+    text(dc, l + 2, 269, "Before you start", 14, TEXT);
+    text(dc, l + 2, 294, setup, 14, MUTED);
+    fill(dc, l, 318, r - l, 1, LINE);
+    text(dc, l + 2, 342, "Stop training", 13, MUTED);
+    right(dc, r - 2, 342, &ui.eat.config.stop_name(), 14, TEXT);
 }
 
 unsafe fn shop_row(ui: &Overlay, dc: HDC, l: i32, r: i32, shop: Shop) {
@@ -253,20 +217,13 @@ unsafe fn station(ui: &Overlay, dc: HDC, l: i32, r: i32, i: usize) {
 fn hint(ui: &Overlay, i: usize) -> (String, bool) {
     use Action::*;
     let tip = match ui.hot {
-        Some(TreadmillStat(_)) => {
-            Some("Each stat keeps its own level, pacing and Auto Eat setting.")
-        }
+        Some(TreadmillStat(_)) => Some("Each stat keeps its own level and pacing."),
         Some(PickSpot(_)) => Some("Click the tool’s purchase pad in Roblox to save its position."),
         Some(PreviewSpot(_)) => Some("Check the saved pad position before starting."),
         Some(ClearSpot(_)) => Some("Forget the saved buy spot for this mode."),
         Some(Protein(_)) => Some("Put Protein in slot 1. Up to 3 attempts when inactive."),
-        Some(TestFood) => Some("Run one Auto Eat test without starting durability training."),
         Some(SpeedDelay(_)) => Some("Type the delay in milliseconds. Tab moves to the next field."),
         Some(ResetDelays) => Some("Restore all five punch delays to their defaults."),
-        Some(Auto(_)) => Some("Auto Eat pauses training for food and stops if none is left."),
-        Some(Threshold(..) | FoodTrack(..) | Reset(_) | Number(_)) => {
-            Some("Eating percentages are shared across all modes.")
-        }
         Some(SpeedGoal(_)) => Some("Training stops at the selected fatigue limit."),
         Some(LiftLevel(_, 0) | Treadmill(_, TreadmillChange::Level(0))) => {
             Some("Choose the highest unlocked level each round.")
@@ -291,12 +248,12 @@ fn hint(ui: &Overlay, i: usize) -> (String, bool) {
     }
     let s = match i {
         1 if ui.speed.spot.is_none() => "Set the buy spot for the Striking Speed tool.",
-        1 => "Equip your style in slot 1. The training tool uses slot 2.",
+        1 => "The saved buy spot is used between rounds.",
         4 if ui.solo.spot.is_none() => "Set the buy spot for the Solo Durability tool.",
         4 => "Waits for full HP between rounds. Combat response is off.",
-        2 | 3 if ui.lift.options(i).protein => "Put Protein in slot 1. Press any key to stop.",
+        2 | 3 if ui.lift.options(i).protein => "Protein is enabled for this station.",
         5 | 6 => pace_hint(ui.treadmill.pacing(i)),
-        _ => "Stand at the station. Press any key to stop.",
+        _ => "Choose a level or let Auto select the highest unlocked level.",
     };
     (s.into(), false)
 }
@@ -312,7 +269,7 @@ pub(super) unsafe fn draw(ui: &Overlay, dc: HDC, l: i32, r: i32, i: usize) {
     if i == 0 {
         striking::draw(ui, dc, l, r);
         if ui.strike.panel == crate::strike::Panel::Training {
-            food(ui, dc, l, r, i);
+            setup_notes(ui, dc, l, r, i);
             striking::training_footer(ui, dc, l, r);
         }
         return;
@@ -345,7 +302,7 @@ pub(super) unsafe fn draw(ui: &Overlay, dc: HDC, l: i32, r: i32, i: usize) {
         }
         _ => station(ui, dc, l, r, i),
     }
-    food(ui, dc, l, r, i);
+    setup_notes(ui, dc, l, r, i);
     let action = match i {
         1 => Action::UseShop(Shop::Speed),
         4 => Action::UseShop(Shop::Solo),

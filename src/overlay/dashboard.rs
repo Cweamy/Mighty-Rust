@@ -74,6 +74,8 @@ pub enum Action {
     MonitorNow(bool),
     Clear,
     Bind,
+    StopBind,
+    StopReset,
     Threshold(bool, i8),
     Number(numbers::Number),
     FoodTrack(bool, i32),
@@ -209,9 +211,6 @@ pub(super) fn target(open: bool, page: Option<usize>, l: i32, x: i32, y: i32) ->
                 return Some(Action::UseTreadmill(i));
             }
         }
-        if (240..277).contains(&y) {
-            return Some(Action::Auto(i));
-        }
     }
     None
 }
@@ -338,13 +337,6 @@ impl Overlay {
                             }
                         }
                     }
-                    if shop == Shop::Solo
-                        && self.eat.config.enabled[crate::solo::MODE]
-                        && (end - 150..end - 62).contains(&x)
-                        && (244..272).contains(&y)
-                    {
-                        return Some(Action::TestFood);
-                    }
                     if shop == Shop::Speed
                         && self.speed.custom_delays()
                         && (148..176).contains(&y)
@@ -377,11 +369,6 @@ impl Overlay {
             }
             if self.config_open {
                 return settings::hit(self, x, y);
-            }
-            if self.page.is_some()
-                && let Some(a) = training::food_hit(self, end, x, y)
-            {
-                return Some(a);
             }
         }
         if self.page.is_none() && !self.config_open {
@@ -662,27 +649,7 @@ unsafe fn aligned(dc: HDC, x: i32, y: i32, s: &str, size: i32, c: u32, right: bo
     if s.is_empty() {
         return;
     }
-    let face = if s.contains(':') {
-        w!("Consolas")
-    } else {
-        w!("Segoe UI")
-    };
-    let font = CreateFontW(
-        -size,
-        0,
-        0,
-        0,
-        if size >= 16 { 600 } else { 400 },
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        4,
-        0,
-        face,
-    );
+    let font = ui_font(size, if size >= 16 { 600 } else { 400 }, s.contains(':'));
     let old = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, c);
@@ -701,7 +668,6 @@ unsafe fn aligned(dc: HDC, x: i32, y: i32, s: &str, size: i32, c: u32, right: bo
         DT_SINGLELINE | DT_VCENTER | if right { DT_RIGHT } else { DT_LEFT },
     );
     SelectObject(dc, old);
-    DeleteObject(font);
 }
 
 #[test]
@@ -716,10 +682,7 @@ fn each_station_page_starts_its_own_loop() {
         assert_eq!(target(true, Some(i), inset, W / 2, 387), expected);
         assert_eq!(target(false, Some(i), inset, W / 2, 387), None);
         assert_eq!(target(true, Some(i), inset, W / 2, 407), None);
-        assert_eq!(
-            target(true, Some(i), inset, W / 2, 258),
-            Some(Action::Auto(i))
-        );
+        assert_eq!(target(true, Some(i), inset, W / 2, 258), None);
     }
 }
 
@@ -793,7 +756,7 @@ fn level_and_protein_hitboxes_match_the_painted_choices() {
 
 #[test]
 fn treadmill_is_one_destination_with_two_separate_targets() {
-    let mut ui = Overlay::new(null_mut(), null_mut(), 800).unwrap();
+    let mut ui = Overlay::new(null_mut(), 800).unwrap();
     ui.open = true;
     ui.startup = false;
     ui.animating = false;
@@ -809,12 +772,9 @@ fn treadmill_is_one_destination_with_two_separate_targets() {
                 assert_eq!(ui.hit(x, 79), Some(Action::TreadmillStat(mode)));
             }
         }
-        assert_eq!(ui.hit(660, 258), Some(Action::Auto(shown)));
+        assert_eq!(ui.hit(660, 258), None);
         assert_eq!(ui.hit(350, 386), Some(Action::UseTreadmill(shown)));
-        assert_eq!(ui.hit(300, 299), Some(Action::FoodTrack(false, W - 20)));
-        assert_eq!(
-            ui.hit(W - 100, 336),
-            Some(Action::Number(numbers::Number::Hunger(true)))
-        );
+        assert_eq!(ui.hit(300, 299), None);
+        assert_eq!(ui.hit(W - 100, 336), None);
     }
 }

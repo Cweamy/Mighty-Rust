@@ -1,6 +1,6 @@
 [package]
 name = "mighty-rust"
-version = "0.1.3"
+version = "0.1.16"
 edition = "2024"
 
 [dependencies]

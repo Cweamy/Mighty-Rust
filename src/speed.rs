@@ -887,7 +887,7 @@ impl Speed {
                 self.misses = 0;
                 self.empty_since = None;
                 self.issue(
-                    Pending::mouse(game, (400, 310), None),
+                    Pending::button(game, (400, 310)),
                     Phase::Used,
                     "Starting training",
                 );

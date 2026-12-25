@@ -808,7 +808,7 @@ impl Treadmill {
         if self
             .input
             .as_ref()
-            .is_some_and(|(_, p)| !p.aiming_at_station())
+            .is_some_and(|(_, p)| !p.aiming_at_button())
             && !self.poll(game)
         {
             return;
@@ -941,7 +941,7 @@ impl Treadmill {
             Command::Eat => self.food(game, eat, stats, now),
             _ => {
                 let point = self.menu_target(cmd);
-                if let Some(input) = windows::Pending::station(game, point) {
+                if let Some(input) = windows::Pending::button(game, point) {
                     self.input = Some((cmd, input));
                 } else {
                     self.stop("Treadmill click blocked. Check focus");

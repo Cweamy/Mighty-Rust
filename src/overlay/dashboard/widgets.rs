@@ -30,6 +30,8 @@ impl Style {
 fn field(ui: &Overlay, action: Action) -> (String, bool) {
     match action {
         Action::Number(field) => ui.number.display(ui, field),
+        Action::StopBind if ui.stop_binding => ("Press a key".into(), true),
+        Action::StopBind => (ui.eat.config.stop_name(), false),
         Action::Bind if ui.eat.binding => ("Press a key".into(), true),
         Action::Bind => (ui.eat.config.key_name(), false),
         Action::MonitorInterval => match &ui.prefs.editing {

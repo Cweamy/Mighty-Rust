@@ -48,6 +48,7 @@
 
 !/src/overlay/
 !/src/overlay/dashboard.rs
+!/src/overlay/invite.rs
 !/src/overlay/fatigue.rs
 !/src/overlay/instance.rs
 !/src/overlay/window.rs
@@ -93,3 +94,7 @@
 !/src/treadmill/rates.rs
 !/src/treadmill/tests.rs
 !/src/treadmill/vision.rs
+
+!/tools/generate_marker.py
+!/src/overlay/notifications/marker_masks.rs
+!/src/overlay/notifications/marker.rs

@@ -37,7 +37,13 @@ impl StopKeys {
         self.armed = enabled;
         true
     }
-    pub fn pressed(&mut self, data: LPARAM, game: HWND, exempt: Option<replay::Shortcut>) -> bool {
+    pub fn pressed(
+        &mut self,
+        data: LPARAM,
+        game: HWND,
+        exempt: Option<replay::Shortcut>,
+        binding: Option<u16>,
+    ) -> bool {
         if !self.armed || unsafe { GetForegroundWindow() != game } {
             return false;
         }
@@ -59,7 +65,7 @@ impl StopKeys {
             return false;
         }
         let k = unsafe { event.data.keyboard };
-        self.chord.stop(k, exempt)
+        self.chord.filtered(k, exempt, binding)
     }
 }
 
@@ -71,6 +77,17 @@ struct ReplayChord {
     matched: bool,
 }
 impl ReplayChord {
+    fn filtered(
+        &mut self,
+        k: RAWKEYBOARD,
+        exempt: Option<replay::Shortcut>,
+        binding: Option<u16>,
+    ) -> bool {
+        if let Some(key) = binding {
+            return (k.VKey == key || k.VKey == 27) && self.stop(k, None);
+        }
+        self.stop(k, exempt)
+    }
     fn stop(&mut self, k: RAWKEYBOARD, exempt: Option<replay::Shortcut>) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
         if k.ExtraInformation == crate::eat::windows::MACRO_INPUT as u32
@@ -118,15 +135,25 @@ impl Drop for StopKeys {
 
 #[test]
 fn physical_key_stops_but_macro_input_and_key_release_do_not() {
-    for vk in [0x41, 0x57, 0x20, 0x77, 0x1b] {
+    for vk in [0x41, 0x57, 0x20, 0x77, 0x1b, 0x10, 0xa0, 0xa1] {
         let mut key = RAWKEYBOARD {
             Message: WM_KEYDOWN,
             VKey: vk,
             ..Default::default()
         };
         assert!(ReplayChord::default().stop(key, None));
+        let default = crate::eat::Config::default().stop_key;
+        assert_eq!(
+            ReplayChord::default().filtered(key, None, default),
+            matches!(vk, 0x20 | 27)
+        );
+        assert_eq!(
+            ReplayChord::default().filtered(key, None, Some(0x77)),
+            matches!(vk, 0x77 | 27)
+        );
         key.ExtraInformation = crate::eat::windows::MACRO_INPUT as u32;
         assert!(!ReplayChord::default().stop(key, None));
+        assert!(!ReplayChord::default().filtered(key, None, default));
         key.Message = WM_KEYUP;
         key.ExtraInformation = 0;
         assert!(!ReplayChord::default().stop(key, None));
