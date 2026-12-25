@@ -3,6 +3,8 @@
 !/.gitignore
 !/Cargo.toml
 !/Cargo.lock
+!/build.rs
+!/logo.ico
 !/LICENSE
 !/README.md
 
@@ -10,9 +12,6 @@
 !/.github/workflows/
 !/.github/workflows/ci.yml
 !/.github/workflows/release.yml
-
-!/docs/
-!/docs/downloads.svg
 
 !/src/
 !/src/combat.rs

@@ -107,7 +107,7 @@ jobs:
           $package = Join-Path $env:RUNNER_TEMP 'macro-source'
           $source = Join-Path $env:GITHUB_WORKSPACE 'src'
           New-Item -ItemType Directory -Path $package | Out-Null
-          Copy-Item -LiteralPath @('Cargo.toml', 'Cargo.lock') -Destination $package
+          Copy-Item -LiteralPath @('Cargo.toml', 'Cargo.lock', 'build.rs', 'logo.ico') -Destination $package
           Get-ChildItem -LiteralPath $source -Recurse -File -Filter '*.rs' | ForEach-Object {
             $relative = $_.FullName.Substring($env:GITHUB_WORKSPACE.Length + 1)
             $destination = Join-Path $package $relative
@@ -204,11 +204,16 @@ jobs:
           if (!$rustupRoot -and $env:USERPROFILE) { $rustupRoot = Join-Path $env:USERPROFILE '.rustup' }
           $roots = @()
           try {
+            # AWS-LC can compile from 8.3 paths. On hosted runners even the
+            # profile directory can have a different short name.
+            $filesystem = New-Object -ComObject Scripting.FileSystemObject
             foreach ($root in @($sourceRoot, $env:GITHUB_WORKSPACE, $cargoRoot, $rustupRoot, $env:USERPROFILE, $env:RUNNER_TEMP)) {
               if ($root -notmatch '\A[A-Za-z]:[\\/]') { throw 'Invalid build root.' }
               $absolute = [IO.Path]::GetFullPath($root).TrimEnd([char]92, [char]47)
               if ($absolute.Length -le 3 -or $absolute -match '["=\x00-\x1f]') { throw 'Invalid build root.' }
               if ($roots -notcontains $absolute) { $roots += $absolute }
+              $short = $filesystem.GetFolder($absolute).ShortPath
+              if ($short -and $roots -cnotcontains $short) { $roots += $short }
             }
           } catch {
             throw 'Could not establish safe absolute build roots for the release.'

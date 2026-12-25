@@ -1,67 +1,100 @@
-# Mighty Rust
+<p align="center">
+  <img src="logo.ico" width="88" alt="Cream's Macro">
+</p>
 
-Mighty Rust is a Windows training macro for the Roblox desktop player. It reads the game window and sends keyboard and mouse input during live training. Use it only where Roblox and the game's rules permit automation.
+<h1 align="center">Cream's Macro | Mighty Rust</h1>
 
-No Windows build has been published yet. Build `mighty-rust.exe` from source using the steps below. The planned public build lets you check for updates manually or opt in to automatic checks of public stable release information on GitHub. It does not install updates automatically. Release signing is not set up yet. When builds are available, download them manually from [GitHub Releases](https://github.com/Cweamy/Mighty-Rust/releases).
+<p align="center">
+  <strong>Seven training modes for Mighty Omega on the Roblox desktop player</strong><br>
+  Track fatigue, manage food and preview what the macro sees before starting a run.
+</p>
 
-[![Windows build](https://github.com/Cweamy/Mighty-Rust/actions/workflows/ci.yml/badge.svg)](https://github.com/Cweamy/Mighty-Rust/actions/workflows/ci.yml)
-[![Stable Windows downloads and seven-day change](docs/downloads.svg)](https://github.com/Cweamy/Mighty-Rust/releases)
+<p align="center">
+  <a href="https://github.com/Cweamy/Mighty-Rust/actions/workflows/ci.yml"><img src="https://github.com/Cweamy/Mighty-Rust/actions/workflows/ci.yml/badge.svg?branch=main" alt="Macro CI on main"></a>
+  <a href="#build-on-windows"><img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square" alt="Windows x64"></a>
+  <a href="https://github.com/Cweamy/Mighty-Rust/releases"><img src="https://img.shields.io/github/downloads/Cweamy/Mighty-Rust/mighty-rust.exe?style=flat-square&amp;label=EXE%20downloads&amp;color=159779" alt="EXE downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT license"></a>
+</p>
 
-The download badge counts stable Windows executables. The seven-day change reads **Collecting** until seven days of comparable counts are available.
+<p align="center">
+  <a href="#build-on-windows">Build</a> ·
+  <a href="#first-run">First run</a> ·
+  <a href="#training-modes">Training modes</a> ·
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="#privacy-and-recording">Privacy</a> ·
+  <a href="https://github.com/Cweamy/Mighty-Rust/issues">Report a bug</a>
+</p>
 
 ## Build on Windows
 
-Install a current Rust toolchain with Cargo and the Microsoft C++ build tools for MSVC. Run this command in PowerShell from the repository root.
+**Build from source for now.** The first Windows executable has yet to be published on [GitHub Releases](https://github.com/Cweamy/Mighty-Rust/releases). Update checks are optional. You download and install new builds yourself.
+
+Install stable Rust for Windows x64 (MSVC), Visual Studio Build Tools with **Desktop development with C++**, and a Windows SDK. Open PowerShell in the repository root and run
 
 ```powershell
 cargo build --release --locked
 ```
 
-The executable is `target\release\mighty-rust.exe`. The optional local recorders also need `ffmpeg.exe` available on your PATH.
+The build creates `target\release\mighty-rust.exe`. Only the optional local video recorders require `ffmpeg.exe` on your PATH.
 
 ## First run
 
-1. Close all older copies of Mighty Rust or any earlier build before continuing.
-2. Open the Roblox desktop player, join the game, and exit fullscreen. Launch `mighty-rust.exe`. Mighty Rust looks for the player and requests an **800 × 599** client area, the game content inside the window borders.
-3. Try the preview below with the game window visible. When you are ready for a live run, prepare the matching activity in the game, choose its mode in the overlay, and stay at the keyboard to test stopping.
+Mighty Rust reads the Roblox window and sends keyboard and mouse input during training. Use it only where Roblox and the game's rules permit automation.
 
-| Mode | Activity |
-| --- | --- |
-| Striking Power | Train punch power. |
-| Striking Speed | Train strike speed at the punching bag. |
-| Bench Press | Train at the bench. |
-| Barbell Squat | Train at the squat station. |
-| Solo Durability | Train durability alone while the mode watches your HP. |
-| Treadmill · Stamina | Train stamina on the treadmill. |
-| Treadmill · Running Speed | Train running speed on the treadmill. |
+1. Close older copies of the macro. Join the game in the Roblox desktop player and exit fullscreen.
+2. Launch `mighty-rust.exe`. It requests an **800 × 599** game area inside the window borders. Keep the game visible.
+3. Try the [read-only preview](#preview-a-run) and compare its readings with the game.
+4. Prepare your training station, choose the matching mode in the overlay and start a short run. Test the stop control while you're at the keyboard.
 
-### Set up supplements
+> [!IMPORTANT]
+> **To stop**, focus Roblox and press any key except your instant replay shortcut, or reopen the full overlay. Confirm training has stopped before leaving. The overlay's close button exits Mighty Rust.
+>
+> Review **Combat** settings first. The critical-HP **Close** action can close Roblox if the macro detects an attack.
 
-For Bench Press or Barbell Squat, place Protein in hotbar slot 1 before enabling Protein. Its buff badge is gold. For Auto Striking Power, put your fighting style in slot 1 and Scalar in slot 2 before enabling Scalar. Its buff badge is red.
+## Training modes
 
-Mighty Rust checks the buff badge and slot highlight and makes up to three use attempts per batch. Place the correct items yourself. The checks cannot read quantities or guarantee that a dose registered. If the equip highlight is missing, the slot is empty, or a use cannot be confirmed, Mighty Rust stops supplement attempts for the rest of that run. After refilling the slot, restart training to try again. Auto Striking Power checks that the fighting style in slot 1 is highlighted before resuming and can stop training if it cannot verify the highlight.
+Use the number in the first column with `--dry-run`.
 
-### Quick preview
+| # | Mode | Setup |
+| --- | --- | --- |
+| 1 | Striking Power | Equip your fighting style. For Scalar, see [supplements](#supplements). |
+| 2 | Striking Speed | Stand at the punching bag. |
+| 3 | Bench Press | Set up at the bench. Protein is optional. |
+| 4 | Barbell Squat | Set up at the squat station. Protein is optional. |
+| 5 | Solo Durability | Keep the HP bar visible so the macro can monitor it. |
+| 6 | Treadmill · Stamina | Select stamina at the treadmill. |
+| 7 | Treadmill · Running Speed | Select running speed at the treadmill. |
 
-Stop any live run first and make sure the visible Roblox client is 800 × 599. From the repository root, run the command below to sample **Striking Power** three times. Compare the health, stamina, and food readings with the on-screen game indicators. The preview shows what it would do about food or combat. Punch timing is checked separately. The preview leaves the window size alone, sends no game input, requests no disconnects, and writes no stats. Use mode numbers 1–7 in the table order. The command-line preview and tests do not check GitHub for updates.
+### Preview a run
+
+Stop live training and keep the 800 × 599 Roblox window visible. This example samples Striking Power three times.
 
 ```powershell
 Start-Process -FilePath '.\target\release\mighty-rust.exe' -ArgumentList '--dry-run', '1', '--once' -NoNewWindow -Wait
 ```
 
-### Stop safely
+Compare health, stamina and food with the on-screen bars. The preview reports what it would do about food or combat. It leaves the window size alone, sends no input, requests no disconnects and writes no stats. Punch timing is tested separately. Neither the preview nor the tests check GitHub for updates.
 
-With Roblox focused, press a key other than the configured instant replay shortcut. You can also reopen the full overlay to stop training. Confirm the run has stopped before leaving the keyboard, and use the overlay's close button to exit Mighty Rust. The keyboard stop check runs during active runs or tests and does not log typed text. Review the Combat settings before using them. The critical-HP **Close** action can close Roblox when the mode detects an attack.
+### Supplements
 
-## Window and display issues
+| Mode | Slot 1 | Slot 2 | Buff badge |
+| --- | --- | --- | --- |
+| Bench Press or Barbell Squat | Protein | — | Gold |
+| Striking Power | Fighting style | Scalar | Red |
+
+Place the items before enabling the supplement. The macro checks the slot highlight and buff badge up to three times per batch. It cannot read quantities or guarantee a dose registered.
+
+If the slot is empty, the highlight is missing or use cannot be confirmed, supplement attempts stop for that run. Refill the slot and restart training to retry. Striking Power can also stop if it cannot confirm your fighting style is selected again.
+
+## Troubleshooting
 
 - Restore Roblox from the taskbar, exit fullscreen, and focus it before relaunching Mighty Rust. The preview reports the actual client size if capture fails. Windows may adjust the requested size, so recheck after moving Roblox to another monitor or changing display scaling (DPI).
 - After reconnecting through Remote Desktop (RDP), restore and focus Roblox in that session and repeat the preview. If capture or input still fails, compare on the local Windows desktop before starting a live run.
 - If preview readings disagree with what you see in Roblox, try the display's default RGB settings and repeat the preview. If readings still disagree and NVIDIA sharpening is on, compare with sharpening temporarily off. If you see stutter or inconsistent timing and G-SYNC is on, compare with it temporarily off. Change one setting at a time, repeat the same check, and restore the original setting after each comparison.
 
-## Optional features and where data goes
+## Privacy and recording
 
-Settings and stats are stored under `%LOCALAPPDATA%\MightyRust`. Windows encrypts the saved Discord webhook locally. Discord uploads are visible to people who can access the destination channel and may become public if shared there.
+The keyboard stop check runs during active runs and tests without logging typed text. Settings and stats are stored under `%LOCALAPPDATA%\MightyRust`. Windows encrypts the saved Discord webhook locally. Discord uploads are visible to people who can access the destination channel and may become public if shared there.
 
 | Feature | Data and destination |
 | --- | --- |
