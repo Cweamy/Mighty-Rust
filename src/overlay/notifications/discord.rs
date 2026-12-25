@@ -64,7 +64,7 @@ fn event_body(mask: u8, mode: Option<usize>) -> Value {
     let title = mode
         .and_then(|i| crate::stats::MODES.get(i))
         .copied()
-        .unwrap_or("Mighty Rust");
+        .unwrap_or(crate::APP_NAME);
     let labels = super::EVENTS
         .iter()
         .enumerate()
@@ -105,7 +105,7 @@ fn multipart(shot: &Snapshot, now: u64) -> Vec<u8> {
         |n| format!("{} (screen estimate)", n),
     );
     let payload = json!({
-        "content":format!("**Mighty Rust · Monitor**   <t:{now}:R>\nBody fatigue · {fatigue}"),
+        "content":format!("**Cream's Macro · Monitor**   <t:{now}:R>\nBody fatigue · {fatigue}"),
         "allowed_mentions":{"parse":[]},
         "attachments":[{"id":0,"filename":"fatigue.png"},{"id":1,"filename":"roblox.png"}],
         "embeds":[

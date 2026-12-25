@@ -22,12 +22,14 @@ mod replay;
 mod signals;
 mod stop;
 mod updates;
+pub(crate) mod window;
 use crate::shop::Shop;
 use dashboard::Action;
 const W: i32 = 704;
 const H: i32 = 464;
 const BAR: i32 = 270;
 const TITLE: i32 = 54;
+const SHOW_DASHBOARD: u32 = WM_APP + 3;
 const REPLAY: u32 = WM_APP + 1;
 
 struct Overlay {
@@ -460,14 +462,14 @@ impl Overlay {
                     .active
                     .is_some_and(|i| self.eat.config.enabled[i])
             {
-                label(dc, W / 2, 18, "Mighty Rust", 16, white);
+                label(dc, W / 2, 18, APP_NAME, 16, white);
                 label(dc, W / 2, 36, &self.eat.status, 11, 0x6260ff);
                 return;
             }
         }
         if opacity > 0. {
             let shade = 16 + (((white & 255) - 16) as f32 * opacity) as u32;
-            label(dc, W / 2, TITLE / 2, "Mighty Rust", 18, shade * 0x010101);
+            label(dc, W / 2, TITLE / 2, APP_NAME, 18, shade * 0x010101);
         }
     }
 }
@@ -545,6 +547,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     if msg == instance::RELAUNCH {
         return instance::reply(hwnd, wp);
     }
+    // Taskbar and Alt+Tab activation must not consume a direct overlay click.
+    if msg == WM_ACTIVATE && wp as u16 == WA_ACTIVE as u16 {
+        PostMessageW(hwnd, SHOW_DASHBOARD, 0, 0);
+    }
     if msg == WM_MOUSEACTIVATE {
         // Activate and deliver the original click, even when Roblox has focus.
         return MA_ACTIVATE as LRESULT;
@@ -589,37 +595,11 @@ unsafe fn place_picker(picker: HWND, game: HWND) -> bool {
 
 pub fn run(game: HWND) -> io::Result<()> {
     unsafe {
-        let class = w!("MightyRustBubble");
         if launch() != Launch::Start {
             return Ok(());
         }
         let instance = GetModuleHandleW(null_mut());
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(proc),
-            hInstance: instance,
-            lpszClassName: class,
-            ..Default::default()
-        };
-        if RegisterClassW(&wc) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-            class,
-            w!("Mighty Rust"),
-            WS_POPUP,
-            0,
-            0,
-            W,
-            H,
-            game,
-            null_mut(),
-            instance,
-            null_mut(),
-        );
-        if hwnd.is_null() {
-            return Err(io::Error::last_os_error());
-        }
+        let hwnd = window::create(game)?;
         let pointer_class = w!("MightyRustPointer");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(pointer_proc),
@@ -748,6 +728,13 @@ pub fn run(game: HWND) -> io::Result<()> {
                 InvalidateRect(hwnd, null_mut(), 0);
             }
             match msg.message {
+                SHOW_DASHBOARD if !ui.open && ui.picking.is_none() => {
+                    ui.open = true;
+                    ui.startup = false;
+                    ui.animating = false;
+                    ui.sync(hwnd);
+                    InvalidateRect(hwnd, null_mut(), 0);
+                }
                 // Input could have started after the replay was queued.
                 REPLAY if !ui.idle_for_relaunch() => continue,
                 REPLAY => {

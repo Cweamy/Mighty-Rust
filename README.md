@@ -46,15 +46,15 @@ The build creates `target\release\mighty-rust.exe`.
 
 ## First run
 
-Mighty Rust reads the Roblox window and sends keyboard and mouse input during training. Use it only where Roblox and the game's rules permit automation.
+Cream's Macro reads the Roblox window and sends keyboard and mouse input during training. Use it only where Roblox and the game's rules permit automation.
 
 1. Close older copies of the macro. Join the game in the Roblox desktop player and exit fullscreen.
-2. Launch `mighty-rust.exe`. It requests an **800 × 599** game area inside the window borders. Keep the game visible.
+2. Launch `mighty-rust.exe`. Look for **Cream's Macro** on the Windows taskbar. If you launch it before Roblox, a waiting window appears until you join. The macro requests an **800 × 599** game area inside the window borders. Keep the game visible.
 3. Try the [read-only preview](#preview-a-run) and compare its readings with the game.
 4. Prepare your training station, choose the matching mode in the overlay and start a short run. Test the stop control while you're at the keyboard.
 
 > [!IMPORTANT]
-> **To stop**, focus Roblox and press any key except your instant replay shortcut, or reopen the full overlay. Confirm training has stopped before leaving. The overlay's close button exits Mighty Rust.
+> **To stop**, focus Roblox and press any key except your instant replay shortcut, or reopen the full overlay. Confirm training has stopped before leaving. The overlay's close button exits Cream's Macro.
 >
 > Review **Combat** settings first. The critical-HP **Close** action can close Roblox if the macro detects an attack.
 
@@ -95,7 +95,7 @@ If the slot is empty, the highlight is missing or use cannot be confirmed, suppl
 
 ## Troubleshooting
 
-- Restore Roblox from the taskbar, exit fullscreen, and focus it before relaunching Mighty Rust. The preview reports the actual client size if capture fails. Windows may adjust the requested size, so recheck after moving Roblox to another monitor or changing display scaling (DPI).
+- Restore Roblox from the taskbar, exit fullscreen, and focus it before relaunching Cream's Macro. The preview reports the actual client size if capture fails. Windows may adjust the requested size, so recheck after moving Roblox to another monitor or changing display scaling (DPI).
 - After reconnecting through Remote Desktop (RDP), restore and focus Roblox in that session and repeat the preview. If capture or input still fails, compare on the local Windows desktop before starting a live run.
 - If preview readings disagree with what you see in Roblox, try the display's default RGB settings and repeat the preview. If readings still disagree and NVIDIA sharpening is on, compare with sharpening temporarily off. If you see stutter or inconsistent timing and G-SYNC is on, compare with it temporarily off. Change one setting at a time, repeat the same check, and restore the original setting after each comparison.
 

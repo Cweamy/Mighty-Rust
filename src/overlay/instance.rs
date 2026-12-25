@@ -142,7 +142,7 @@ unsafe fn request(hwnd: HWND, stamp: usize) -> Launch {
                 w!(
                     "An older copy is running. Press a key to stop training, close the macro with its red button, then reopen it."
                 ),
-                w!("Mighty Rust"),
+                window::TITLE_TEXT,
                 MB_OK | MB_ICONINFORMATION,
             );
             Launch::Occupied
@@ -156,7 +156,8 @@ unsafe fn request(hwnd: HWND, stamp: usize) -> Launch {
 pub(crate) fn launch() -> Launch {
     let stamp = build();
     unsafe {
-        let existing = FindWindowW(w!("MightyRustBubble"), w!("Mighty Rust"));
+        // Match v0.1.0 too, even though its window title was different.
+        let existing = FindWindowW(window::CLASS, null_mut());
         if existing.is_null() {
             Launch::Start
         } else {

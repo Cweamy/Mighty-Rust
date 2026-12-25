@@ -48,6 +48,7 @@
 !/src/overlay/dashboard.rs
 !/src/overlay/fatigue.rs
 !/src/overlay/instance.rs
+!/src/overlay/window.rs
 !/src/overlay/lift_clock.rs
 !/src/overlay/notifications.rs
 !/src/overlay/replay.rs

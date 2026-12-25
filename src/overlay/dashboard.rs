@@ -436,11 +436,12 @@ impl Overlay {
         corners(dc, l, 0, r - l, H, 10, TEXT);
         fill(dc, l + 12, TITLE - 4, r - l - 24, 1, LINE);
         sidebar::draw(self, dc, l);
+        window::draw_logo(dc, W / 2 - 92, TITLE / 2 - 12, 24);
         label(
             dc,
             W / 2,
             TITLE / 2,
-            "Mighty Rust",
+            APP_NAME,
             18,
             if self.hot == Some(Action::Title) {
                 0xffffff

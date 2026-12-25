@@ -23,6 +23,7 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
+const APP_NAME: &str = "Cream's Macro";
 const FALLBACK: (i32, i32) = (800, 599);
 
 fn is_player(hwnd: HWND) -> bool {
@@ -190,7 +191,7 @@ fn ensure_windowed(hwnd: HWND) -> io::Result<()> {
         sleep(Duration::from_millis(40));
     }
     Err(io::Error::other(
-        "Roblox did not return to windowed mode. Focus Roblox and relaunch Mighty Rust.",
+        "Roblox did not return to windowed mode. Focus Roblox and relaunch Cream's Macro.",
     ))
 }
 
@@ -296,18 +297,11 @@ fn main() -> io::Result<()> {
             return Ok(());
         }
     }
-    println!("Mighty Rust - waiting for Roblox Player (Ctrl+C to cancel)");
-    loop {
-        let hwnd = find_player();
-        if !hwnd.is_null() {
-            sleep(Duration::from_millis(500));
-            if is_player(hwnd) {
-                resize(hwnd)?;
-                return overlay::run(hwnd);
-            }
-        }
-        sleep(Duration::from_millis(500));
+    if let Some(game) = overlay::window::wait_for_player()? {
+        resize(game)?;
+        return overlay::run(game);
     }
+    Ok(())
 }
 
 #[test]
