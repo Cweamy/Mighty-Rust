@@ -12,6 +12,7 @@ use windows_sys::{
 
 const KEY: u32 = 0xff00ff;
 mod dashboard;
+mod disconnect;
 pub(crate) mod fatigue;
 mod instance;
 mod invite;
@@ -60,6 +61,7 @@ struct Overlay {
     prefs: notifications::Preferences,
     food_report: bool,
     dash_display: Option<(u8, u64)>,
+    disconnected: bool,
     recorder: crate::recording::Recorder,
     hot: Option<Action>,
     pressed: Option<Action>,
@@ -128,6 +130,7 @@ impl Overlay {
             prefs: notifications::Preferences::load(dir),
             food_report: false,
             dash_display: None,
+            disconnected: false,
             hot: None,
             pressed: None,
             drag: None,
@@ -232,6 +235,9 @@ impl Overlay {
                 || self.combat.evading())
     }
     unsafe fn sync(&mut self, hwnd: HWND) {
+        if self.open {
+            self.disconnected = false;
+        }
         let farming = if let Some(mode) = self.lift.mode().or(self.treadmill.mode()) {
             Some(mode)
         } else if self.solo.farming() {
@@ -354,6 +360,11 @@ impl Overlay {
         }
         if !self.open && !self.animating {
             self.grip(dc, x + width);
+            if self.disconnected {
+                label(dc, W / 2, 18, "Roblox disconnected", 16, 0x8080ff);
+                label(dc, W / 2, 36, "Macro stopped", 12, white);
+                return;
+            }
             if self.recorder.enabled() {
                 fill(dc, x + 16, 23, 7, 7, 0x575fff);
             }
@@ -753,6 +764,7 @@ pub fn run(game: HWND) -> io::Result<()> {
         let mut msg = MSG::default();
         let mut lifting_clock = lift_clock::LiftClock::default();
         let mut invite = invite::Invite::default();
+        let mut connection = disconnect::Monitor::default();
         let mut stop_keys = stop::StopKeys::default();
         while instance::wait(&ui, || {
             lifting_clock.next(
@@ -775,6 +787,13 @@ pub fn run(game: HWND) -> io::Result<()> {
             if msg.message == WM_TIMER && ui.accepts_stop() {
                 manual_stop |=
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(27) < 0;
+            }
+            if msg.message == WM_TIMER && connection.detected(&ui) {
+                invite = Default::default();
+                ui.stop_disconnected();
+                crate::eat::windows::release_held_keys();
+                ui.sync(hwnd);
+                InvalidateRect(hwnd, null_mut(), 0);
             }
             if manual_stop {
                 crate::eat::windows::release_held_keys();

@@ -49,6 +49,7 @@
 !/src/overlay/
 !/src/overlay/dashboard.rs
 !/src/overlay/invite.rs
+!/src/overlay/disconnect.rs
 !/src/overlay/fatigue.rs
 !/src/overlay/instance.rs
 !/src/overlay/window.rs

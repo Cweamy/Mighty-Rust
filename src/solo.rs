@@ -83,7 +83,7 @@ impl Solo {
     pub fn farming(&self) -> bool {
         self.running() && !self.preview && self.food_test.is_none()
     }
-    fn stop(&mut self, why: impl Into<String>) {
+    pub(crate) fn stop(&mut self, why: impl Into<String>) {
         self.food_test = None;
         self.started = None;
         self.pending = None;

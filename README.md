@@ -65,6 +65,8 @@ Cream's Macro reads the Roblox window and sends keyboard and mouse input during 
 4. Prepare your training station, choose the matching mode in the overlay and start a short run. Test the stop control while you're at the keyboard.
 
 > [!IMPORTANT]
+If the English **Disconnected** dialog appears during training, the macro stops and releases held inputs. Reconnect manually and restart training when ready.
+
 > **To stop**, press Space by default, press Esc, or reopen the full overlay. In **Macro settings → General → Stop training**, choose a key, press Backspace for **Any key**, or reset to **Space**. With Roblox focused, a custom stop key takes priority over replay. In Any key mode, the replay shortcut is exempt. Confirm training has stopped before leaving. The overlay's close button exits Cream's Macro.
 >
 > Review **Combat** settings first. The critical-HP **Close** action can close Roblox if the macro detects an attack.
