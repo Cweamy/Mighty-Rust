@@ -29,6 +29,7 @@ pub enum Control {
     Adjust(i32),
     Edit(usize),
     Check,
+    ConfirmM1(bool),
     Gap(usize, i32),
     Feature(usize),
     Auto,
@@ -126,11 +127,16 @@ impl Phase {
     }
 }
 
-// Count falling edges, not samples. A continuous drain counts once. Require
-// two lower readings, then a level or rising bar before arming again.
+// Confirm a fall across two samples. During a smooth drain, only a new
+// sustained step after the debounce can start another punch.
 #[derive(Default)]
 struct Meter {
     last: u8,
+    last_step: u8,
+    last_ms: u32,
+    initial: u8,
+    low: u8,
+    falls: Vec<u32>,
     candidate: Option<(u8, u32)>,
     locked: bool,
     stable: u8,
@@ -140,30 +146,56 @@ impl Meter {
     fn start(px: u8) -> Self {
         Self {
             last: px,
+            initial: px,
+            low: px,
             ..Self::default()
         }
     }
     fn observe(&mut self, px: u8, ms: u32) {
-        // The first sample after the debounce can itself be the next edge.
-        if self.locked && self.stable >= 2 && ms >= self.drops.last().copied().unwrap_or(0) + 100 {
+        let step = self.last.saturating_sub(px);
+        let confirmed = px.max(self.last);
+        if confirmed < self.low {
+            self.low = confirmed;
+            self.falls.push(self.last_ms);
+        }
+        let since = ms.saturating_sub(self.drops.last().copied().unwrap_or(0));
+        if self.locked && self.candidate.is_none() && self.stable >= 2 && since >= 100 {
             self.locked = false;
         }
-        if self.locked {
-            self.stable = if px >= self.last {
-                self.stable.saturating_add(1)
-            } else {
-                0
-            };
-        } else if let Some((base, at)) = self.candidate.take() {
+        // A short plateau or a steep step over the previous slope can
+        // separate overlapping hits. Don't infer a hit across a capture gap.
+        if let Some((base, at)) = self.candidate.take() {
             if px < base {
                 self.drops.push(at);
                 self.locked = true;
                 self.stable = u8::from(px >= self.last);
             }
+        } else if self.locked
+            && since >= 125
+            && ms.saturating_sub(self.last_ms) <= 55
+            && step >= self.last_step.saturating_add(2)
+            && self.last_step <= 1
+        {
+            // Keep the lock if this was only a one-frame dip.
+            self.stable = 0;
+            self.candidate = Some((self.last - 1, ms));
+        } else if self.locked {
+            self.stable = if px >= self.last {
+                self.stable.saturating_add(1)
+            } else {
+                0
+            };
         } else if px < self.last {
             self.candidate = Some((self.last, ms));
         }
         self.last = px;
+        self.last_step = step;
+        self.last_ms = ms;
+    }
+    fn drain(&self) -> Option<(u8, u32)> {
+        let amount = self.initial - self.low;
+        let span = self.falls.last()? - self.falls.first()?;
+        (amount >= 4 && span >= 300 && self.falls.len() >= 4).then_some((amount, span))
     }
 }
 
@@ -507,6 +539,9 @@ pub struct Strike {
     unreadable_since: Option<Instant>,
     trial: Trial,
     retry: bool,
+    default_trial: bool,
+    pub confirm_m1: bool,
+    confirmed_drain: Option<(u8, u32)>,
     m2_ready_at: Option<Instant>,
 
     burst_at: Instant,
@@ -553,6 +588,9 @@ impl Strike {
             unreadable_since: None,
             trial: Trial::default(),
             retry: false,
+            default_trial: false,
+            confirm_m1: false,
+            confirmed_drain: None,
             m2_ready_at: None,
 
             burst_at: Instant::now(),
@@ -660,6 +698,7 @@ impl Strike {
             return false;
         }
         if idx == 0 {
+            self.confirmed_drain = None;
             self.settings.delay = delay;
         } else {
             self.settings.gaps[idx - 1] = delay as u64;
@@ -698,10 +737,28 @@ impl Strike {
     pub fn act(&mut self, c: Control) {
         use Control::*;
         self.message.clear();
+        let pending = std::mem::take(&mut self.confirm_m1);
         match c {
+            ConfirmM1(yes) => {
+                if !pending {
+                    return;
+                }
+                if yes {
+                    self.settings.delay = DEFAULT;
+                    self.settings.gaps = DEFAULT_GAPS;
+                    self.average_ms = None;
+                    self.confirmed_drain = self.meter.drain();
+                    self.message = "Four M1s confirmed. Default timings saved.".into();
+                    self.save();
+                } else {
+                    self.message =
+                        "Timings unchanged. Adjust the burst or try Auto Check again.".into();
+                }
+            }
             Tab(panel) => self.panel = panel,
             Edit(i) => self.edit = Some((i, String::new())),
             Adjust(step) => {
+                self.confirmed_drain = None;
                 self.average_ms = None;
                 self.settings.delay = if step == 0 {
                     DEFAULT
@@ -744,6 +801,7 @@ impl Strike {
                 self.auto = c != Check;
                 self.retry = false;
                 self.checking = c == Check;
+                self.default_trial = false;
                 self.assisted = false;
                 self.suggestion = None;
                 self.set_started = None;
@@ -786,6 +844,7 @@ impl Strike {
         self.next = None;
         self.desktop = Stream::default();
         self.started = None;
+        self.default_trial = false;
         self.message = why.into();
     }
     pub(crate) fn uses_scalar(&self) -> bool {
@@ -861,6 +920,9 @@ impl Strike {
                 format!("{label}   {}% → {}%", run.percent, run.target)
             };
         }
+        if self.default_trial {
+            return "Watch for 4 M1s · default speed".into();
+        }
         if self.probing_m1() {
             return if self.started.is_none() {
                 "Check M1 speed".into()
@@ -898,6 +960,9 @@ impl Strike {
         )
     }
     pub fn window_ms(&self) -> u32 {
+        if self.default_trial {
+            return DEFAULT;
+        }
         if self.checking && self.testing() {
             // Search both transitions from the minimum gap, regardless of saved settings.
             match self.phase {
@@ -929,8 +994,13 @@ impl Strike {
     }
     fn retry_m1_check(&mut self, now: Instant) {
         // A fresh combo keeps the measured gaps from the same attempt.
+        self.default_trial = self.retry;
         self.retry = true;
-        self.suggestion = self.suggestion.map(|ms| (ms + 225).min(1500));
+        self.suggestion = if self.default_trial {
+            Some(DEFAULT)
+        } else {
+            self.suggestion.map(|ms| (ms + 225).min(1500))
+        };
         self.trial = Trial::default();
         self.phase = Phase::First;
         self.drops = 0;
@@ -961,15 +1031,29 @@ impl Strike {
         // A missing HUD edge can otherwise repeat an entire calibrated string.
         // Keep the calibration and seven-set measurement strict.
         self.auto
+            && !self.default_trial
             && self.test_sets.is_none()
             && self.phase != Phase::Heavy
-            && self.drops == 3
+            && (self.drops == 3
+                || ((1..=2).contains(&self.drops)
+                    && self.confirmed_drain.zip(self.meter.drain()).is_some_and(
+                        |((amount, span), (actual, duration))| {
+                            actual.abs_diff(amount) <= amount / 6
+                                && duration.abs_diff(span) <= span / 4
+                        },
+                    )))
             && self.clicks >= 4
             && elapsed >= Duration::from_millis(self.delay() as u64)
     }
     fn finish(&mut self, now: Instant) {
         self.release();
         let start = self.started.take();
+        if self.default_trial {
+            self.stop("Default M1 test finished");
+            self.confirm_m1 = true;
+            self.panel = Panel::Adjustment;
+            return;
+        }
         if self.probing_m1() {
             self.suggestion = self.recovery.suggested();
             if self.suggestion.is_none() {
@@ -1006,6 +1090,7 @@ impl Strike {
             }
             self.trial.previous_end = Some(now);
             if self.phase == Phase::Second {
+                self.confirmed_drain = None;
                 self.settings.delay = self.suggestion.take().unwrap();
                 self.settings.gaps = self.trial.gaps;
                 self.average_ms = None;
@@ -1026,6 +1111,10 @@ impl Strike {
                 self.continue_m1(now);
             } else if self.phase == Phase::Heavy && self.retry {
                 self.stop("M2 unverified twice");
+            } else if self.retry && self.phase != Phase::Heavy {
+                // No credit for an uncertain set. Give the player one clean
+                // default-speed M1 burst to watch, then return to the panel.
+                self.retry_m1_check(now);
             } else {
                 self.retry = true;
                 self.drops = 0;
@@ -1131,13 +1220,15 @@ impl Strike {
             self.full_sample = false;
             self.started = None;
             self.drops = 0;
-            self.retry = false;
+            if !self.checking {
+                self.retry = false;
+            }
             // Rest interrupts the set. Resume with the M1 string that leads into M2.
             self.phase = Phase::First;
             self.set_started = None;
             if self.checking {
                 self.trial = Trial::default();
-                self.suggestion = None;
+                self.suggestion = self.default_trial.then_some(DEFAULT);
             }
             self.resting = (px < 140).then_some(px as u16 * 100 / 232);
             self.next = Some(now + Duration::from_millis(150));
@@ -1371,13 +1462,13 @@ impl Strike {
         if self.checking
             && !self.probing_m1()
             && self.phase != Phase::Heavy
-            && self.drops == 3
+            && (1..=3).contains(&self.drops)
             && self.clicks >= 4
             && self.meter.candidate.is_none()
             && self
                 .audio
                 .as_ref()
-                .is_some_and(|a| a.supports(&self.meter.drops))
+                .is_some_and(|a| a.supports(&self.meter.drops, &self.meter.falls))
         {
             self.drops = 4;
             self.assisted = true;
@@ -1961,12 +2052,12 @@ mod tests {
         assert_eq!(meter.drops.len(), 5);
     }
     #[test]
-    fn check_keeps_retrying_partial_strings_even_after_m2() {
+    fn two_incomplete_checks_offer_one_default_trial_even_after_m2() {
         for failed in [Phase::First, Phase::Second] {
             let mut s = setup();
             s.act(Control::Check);
             s.suggestion = Some(1000);
-            for attempt in 0..100 {
+            for attempt in 0..2 {
                 for phase in [Phase::First, Phase::Heavy, Phase::Second] {
                     let start = s.next.unwrap();
                     assert_eq!(s.phase, phase);
@@ -1992,7 +2083,14 @@ mod tests {
                 }
             }
             assert!(s.testing());
-            assert_eq!(s.window_ms(), 1500);
+            assert_eq!(s.window_ms(), DEFAULT);
+            assert!(s.default_trial);
+            let start = s.next.unwrap();
+            s.begin(start, 220);
+            s.finish(start + Duration::from_millis(1300));
+            assert!(s.confirm_m1 && !s.testing());
+            s.act(Control::ConfirmM1(false));
+            assert!(!s.confirm_m1 && !s.testing());
             assert_eq!((s.delay(), s.gaps(), s.count()), (DEFAULT, DEFAULT_GAPS, 0));
         }
     }
@@ -2022,38 +2120,93 @@ mod tests {
         }
     }
     #[test]
-    fn long_auto_retries_until_four_then_advances() {
-        let mut s = setup();
-        s.act(Control::Auto);
-        for phase in [Phase::First, Phase::Second] {
-            s.phase = phase;
-            for i in 0..1000 {
+    fn fast_steps_survive_overlapping_drain_but_smooth_drain_is_one_edge() {
+        let mut fast = Meter::start(220);
+        let mut smooth = Meter::start(220);
+        let mut px = 220;
+        for i in 1..=32u32 {
+            px -= if i % 8 == 1 { 4 } else { 1 };
+            fast.observe(px, i * 25);
+            smooth.observe(220 - i as u8, i * 25);
+        }
+        assert_eq!(fast.drops, [25, 225, 425, 625]);
+        assert_eq!(smooth.drops, [25]);
+        smooth.observe(180, 825);
+        smooth.observe(188, 850);
+        smooth.observe(187, 875);
+        smooth.observe(186, 900);
+        assert_eq!(smooth.drops, [25]);
+    }
+
+    #[test]
+    fn repeated_misses_in_training_pause_for_confirmation_without_credit() {
+        for control in [Control::Auto, Control::FatigueTest] {
+            let mut s = setup();
+            s.settings.delay = 800;
+            s.settings.gaps = [200, 700];
+            s.act(control);
+            s.phase = Phase::Second;
+            for _ in 0..2 {
                 let start = s.next.unwrap();
                 s.begin(start, 220);
-                s.drops = i % 4;
-                let end = start + Duration::from_millis(1300);
-                s.finish(end);
-                assert_eq!(s.next, Some(end + Duration::from_millis(50)));
-                assert_eq!(s.phase, phase);
-                assert_eq!(s.count(), 0);
+                s.drops = 2;
+                s.finish(start + Duration::from_millis(1100));
             }
-            s.begin(s.next.unwrap(), 220);
-            s.drops = 4;
-            s.finish(s.next.unwrap() + Duration::from_millis(900));
-            assert!(!s.retry && s.testing());
-            assert_eq!(
-                s.phase,
-                if phase == Phase::First {
-                    Phase::Heavy
-                } else {
-                    Phase::First
-                }
-            );
+            assert!(s.default_trial);
+            assert_eq!(s.window_ms(), DEFAULT);
+            assert_eq!(s.phase, Phase::First);
+            let start = s.next.unwrap();
+            s.begin(start, 220);
+            s.finish(start + Duration::from_millis(1300));
+            assert!(!s.testing() && s.confirm_m1);
+            s.act(Control::ConfirmM1(false));
+            assert_eq!((s.delay(), s.gaps(), s.count()), (800, [200, 700], 0));
         }
-        assert_eq!(s.count(), 1);
-        s.stop("Stopped");
-        assert!(!s.testing());
     }
+
+    #[test]
+    fn approval_saves_defaults_and_only_matches_a_similar_full_burst() {
+        let dir = std::env::temp_dir().join(format!("mighty-m1-confirm-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut s = Strike::load(dir.clone());
+        s.settings.delay = 775;
+        s.settings.gaps = [200, 700];
+        s.act(Control::Check);
+        for _ in 0..2 {
+            let start = s.next.unwrap();
+            s.begin(start, 220);
+            s.finish(start + Duration::from_secs(4));
+        }
+        let start = s.next.unwrap();
+        s.begin(start, 220);
+        for i in 1..=30 {
+            s.meter.observe(220 - i as u8, i * 25);
+        }
+        s.finish(start + Duration::from_millis(1300));
+        assert_eq!(s.delay(), 775);
+        assert!(s.confirm_m1 && !s.testing());
+        s.act(Control::ConfirmM1(true));
+        let saved = Strike::load(dir.clone());
+        assert_eq!((saved.delay(), saved.gaps()), (DEFAULT, DEFAULT_GAPS));
+        fs::remove_file(&s.path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        s.act(Control::Auto);
+        s.begin(start, 220);
+        s.clicks = 10;
+        s.drops = 1;
+        for i in 1..=12 {
+            s.meter.observe(220 - i as u8, i * 25);
+        }
+        assert!(!s.timed_m1(Duration::from_secs(1)));
+        for i in 13..=30 {
+            s.meter.observe(220 - i as u8, i * 25);
+        }
+        assert!(!s.timed_m1(Duration::from_millis(900)));
+        assert!(s.timed_m1(Duration::from_secs(1)));
+        s.phase = Phase::Heavy;
+        assert!(!s.timed_m1(Duration::from_secs(1)));
+    }
+
     #[test]
     fn recovery_ignores_flicker_and_never_saves_on_timeout() {
         let mut s = setup();

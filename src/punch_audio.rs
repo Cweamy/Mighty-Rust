@@ -72,8 +72,8 @@ impl Listener {
             }
         }
     }
-    pub fn supports(&self, drops: &[u32]) -> bool {
-        matches_punches(&self.sounds, drops)
+    pub fn supports(&self, drops: &[u32], falls: &[u32]) -> bool {
+        matches_punches(&self.sounds, drops) || merged_punches(&self.sounds, drops, falls)
     }
 }
 
@@ -160,10 +160,21 @@ pub fn helper(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
-// Require four spaced transients and a consistent audio/visual offset for
-// three of them. Do not invent a missing first timestamp for M2 -> M1.
-fn matches_punches(sounds: &[u32], drops: &[u32]) -> bool {
-    if sounds.len() != 4 || drops.len() != 3 || sounds[0] < 15 {
+// With fewer than three distinct edges, require four properly spaced
+// sounds AND a sustained stamina decrease near every sound at the same lag.
+fn merged_punches(sounds: &[u32], drops: &[u32], falls: &[u32]) -> bool {
+    if !(1..=2).contains(&drops.len()) || !regular_combo(sounds) {
+        return false;
+    }
+    let lag = i64::from(sounds[0]) - i64::from(drops[0]);
+    let aligned = |sound: u32, fall: u32| (i64::from(sound) - i64::from(fall) - lag).abs() <= 55;
+    (-100..=180).contains(&lag)
+        && sounds.iter().all(|&s| falls.iter().any(|&f| aligned(s, f)))
+        && drops.iter().all(|&f| sounds.iter().any(|&s| aligned(s, f)))
+}
+
+fn regular_combo(sounds: &[u32]) -> bool {
+    if sounds.len() != 4 || sounds[0] < 15 {
         return false;
     }
     let mut min = u32::MAX;
@@ -173,7 +184,13 @@ fn matches_punches(sounds: &[u32], drops: &[u32]) -> bool {
         min = min.min(gap);
         max = max.max(gap);
     }
-    if min < 130 || max > 650 || max > 2 * min {
+    min >= 130 && max <= 650 && max <= 2 * min
+}
+
+// Require four spaced transients and a consistent audio/visual offset for
+// three of them. Do not invent a missing first timestamp for M2 -> M1.
+fn matches_punches(sounds: &[u32], drops: &[u32]) -> bool {
+    if drops.len() != 3 || !regular_combo(sounds) {
         return false;
     }
     (1..4).any(|missing| {
@@ -322,6 +339,16 @@ unsafe fn capture(pid: u32, tx: SyncSender<Event>, stop: Receiver<()>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn merged_audio_needs_four_aligned_confirmed_falls() {
+        let sounds = [140, 340, 540, 740];
+        let falls = [100, 175, 290, 500, 695];
+        assert!(merged_punches(&sounds, &[100], &falls));
+        assert!(merged_punches(&sounds, &[100, 500], &falls));
+        assert!(!merged_punches(&sounds, &[100], &falls[..4]));
+        assert!(!merged_punches(&sounds, &[100, 400], &falls));
+        assert!(!merged_punches(&sounds, &[], &falls));
+    }
     #[test]
     fn only_assist_one_missing_drop_with_aligned_sounds() {
         let sounds = [140, 400, 670, 930];

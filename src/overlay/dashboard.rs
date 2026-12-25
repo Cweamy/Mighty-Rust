@@ -315,6 +315,7 @@ impl Overlay {
             }
             if !self.config_open
                 && let Some(mode @ (0 | 1)) = self.page
+                && !(mode == 0 && self.strike.confirm_m1)
                 && let Some(action) = striking::limit_hit(mode, end, x, y)
             {
                 return Some(action);

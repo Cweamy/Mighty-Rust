@@ -123,6 +123,11 @@ pub(super) fn hit(s: &Strike, left: i32, end: i32, x: i32, y: i32) -> Option<Con
     if !(left..end).contains(&x) {
         return None;
     }
+    if s.confirm_m1 {
+        let mid = (left + end) / 2;
+        return ((296..336).contains(&y) && (x < mid - 4 || x >= mid + 4))
+            .then_some(ConfirmM1(x < mid));
+    }
     if (101..134).contains(&y) {
         return tabs(left, end)
             .into_iter()
@@ -172,6 +177,65 @@ pub(super) unsafe fn draw(ui: &Overlay, dc: HDC, l: i32, r: i32) {
     let mid = (l + r) / 2;
     let hot = |a| ui.hot == Some(Action::Strike(a));
     text(dc, l, 79, "Striking Power", 21, TEXT);
+    if s.confirm_m1 {
+        panel(dc, [l, 120, r - l, 156], &[]);
+        centered_label(
+            dc,
+            mid,
+            150,
+            r - l,
+            "Did you see all 4 M1 punches?",
+            20,
+            TEXT,
+        );
+        centered_label(
+            dc,
+            mid,
+            187,
+            r - l,
+            "Stamina drops overlapped or were hard to read.",
+            14,
+            MUTED,
+        );
+        centered_label(
+            dc,
+            mid,
+            212,
+            r - l,
+            "Check the last burst only. Training is paused.",
+            14,
+            MUTED,
+        );
+        centered_label(
+            dc,
+            mid,
+            249,
+            r - l,
+            &format!(
+                "Burst {DEFAULT} ms   ·   M1 → M2 {} ms   ·   M2 → M1 {} ms",
+                DEFAULT_GAPS[0], DEFAULT_GAPS[1]
+            ),
+            14,
+            TEXT,
+        );
+        action_button(
+            dc,
+            ui,
+            [l, 296, mid - l - 4, 40],
+            Action::Strike(ConfirmM1(true)),
+            "Yes, save defaults",
+            true,
+        );
+        action_button(
+            dc,
+            ui,
+            [mid + 4, 296, r - mid - 4, 40],
+            Action::Strike(ConfirmM1(false)),
+            "No, keep my timings",
+            false,
+        );
+        return;
+    }
     draw_limit(ui, dc, r, 0);
     panel(dc, [l, 101, r - l, 33], &[]);
     for (action, x, w, title) in tabs(l, r) {
@@ -368,6 +432,12 @@ mod tests {
             assert_eq!(hit(&s, l, r, l + 50, 306), Some(Check));
             assert_eq!(hit(&s, l, r, l + 50, 323), None);
             assert_eq!(hit(&s, l, r, l + 50, 403), Some(Auto));
+            s.confirm_m1 = true;
+            assert_eq!(hit(&s, l, r, l + 50, 315), Some(ConfirmM1(true)));
+            assert_eq!(hit(&s, l, r, r - 50, 315), Some(ConfirmM1(false)));
+            assert_eq!(hit(&s, l, r, (l + r) / 2, 315), None);
+            assert_eq!(hit(&s, l, r, l + 50, 403), None);
+            s.confirm_m1 = false;
         }
     }
 }
