@@ -301,6 +301,10 @@ jobs:
             exit $buildExit
           }
           Assert-ExecutablePrivacy $executable $roots
+          $info = (Get-Item -LiteralPath $executable).VersionInfo
+          if ($info.ProductName -cne "Cream's Macro" -or $info.FileDescription -cne "Cream's Macro") {
+            throw 'Incorrect Windows app name.'
+          }
 
       - name: Record executable hash
         id: digest
