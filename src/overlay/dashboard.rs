@@ -475,7 +475,7 @@ impl Overlay {
         } else if self.updates.has_update() {
             right(dc, r - 49, 26, "Update available in settings", 12, ACCENT);
         } else if self.updates.folder().is_some() {
-            right(dc, r - 49, 26, "See settings for saved copy", 12, ACCENT);
+            right(dc, r - 49, 26, "Update ready in settings", 12, ACCENT);
         }
         if self.config_open {
             settings::draw(self, dc);

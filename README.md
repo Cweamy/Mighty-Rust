@@ -30,9 +30,20 @@
 
 1. Download [mighty-rust.exe](https://github.com/Cweamy/Mighty-Rust/releases/latest/download/mighty-rust.exe) for Windows x64. No installer is required.
 2. The EXE is unsigned. To verify it, run `Get-FileHash .\mighty-rust.exe -Algorithm SHA256` in PowerShell from the download folder and compare the result with the [release checksum](https://github.com/Cweamy/Mighty-Rust/releases/latest/download/mighty-rust.exe.sha256).
-3. Follow the [first-run guide](#first-run). Update checks are optional. Download new builds manually from [Releases](https://github.com/Cweamy/Mighty-Rust/releases).
+3. Follow the [first-run guide](#first-run). Use a writable local folder and run as a standard Windows user.
 
 Only the optional local video recorders require `ffmpeg.exe` on your PATH.
+
+## App updates
+
+**Coming from v0.1.0 or v0.1.1?** Close the old copy and [download the current EXE](https://github.com/Cweamy/Mighty-Rust/releases/latest/download/mighty-rust.exe) once. Those versions can only show update notices.
+
+Starting with v0.1.2, new update profiles check GitHub on startup and daily. Change this in **Macro settings → Updates**, or select **Check for updates** at any time.
+
+1. Select **Download** when a newer signed release appears. The macro verifies the release signature, file size and SHA-256 hash.
+2. Stop training and finish active tasks. Select **Replace and restart** to reopen the new version at the same path. Settings stay in place, and the previous EXE stays in the same folder as a `.bak` file.
+
+Closing the app or selecting **Later** leaves the installed EXE unchanged. The update manifest signature is separate from Windows Authenticode signing.
 
 ## Build on Windows
 

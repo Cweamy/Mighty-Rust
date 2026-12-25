@@ -1,6 +1,5 @@
-//! Without a public pin, only a stable version notice is possible.
-//! A signed offer is the only route to an explicit download. A worker
-//! saves a new copy. Closing never starts a write, switch or launch.
+//! Signed offers only. Downloading and replacing the running copy each
+//! require a separate user action. Closing never starts an install.
 mod crypto;
 mod storage;
 #[cfg(test)]
@@ -117,9 +116,15 @@ fn authenticate(
 }
 
 // Bootstrap only through a separately reviewed, trusted build. No runtime override.
-const PIN: Option<crypto::Public> = None;
+const PIN: Option<crypto::Public> = Some([
+    69, 67, 83, 49, 32, 0, 0, 0, 193, 101, 217, 128, 193, 225, 10, 87, 206, 84, 66, 4, 153, 173, 0,
+    34, 214, 160, 223, 137, 81, 38, 59, 160, 209, 15, 62, 72, 159, 38, 62, 17, 72, 238, 120, 208,
+    171, 111, 6, 247, 91, 90, 10, 63, 120, 195, 89, 154, 66, 31, 90, 35, 242, 78, 128, 111, 29,
+    120, 226, 196, 9, 136, 9, 50,
+]);
 const NO_KEY: &str = "Downloads require a trusted signing key.";
 enum Job {
+    Startup,
     Load,
     Save(bool),
     Automatic,
@@ -136,7 +141,7 @@ enum Reply {
     Prompt(Offer),
     Preference(bool),
     PreferenceUnavailable(&'static str),
-    Ready(String),
+    Ready(String, Offer),
 }
 
 fn execute(
@@ -151,6 +156,7 @@ fn execute(
     let asset =
         |tag: &str, name: &str| format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
     match job {
+        Job::Startup => Ok(Reply::Preference(store()?.initial(cancel)?)),
         Job::Load => Ok(Reply::Preference(store()?.automatic()?)),
         Job::Save(on) => {
             store()?.set_automatic(on, cancel)?;
@@ -199,13 +205,14 @@ fn execute(
             let bytes = get(&asset(&offer.tag, ASSET), offer.size)?;
             offer.verify(&bytes)?;
             cancel.active()?;
+            let package = Package { offer, bytes };
             let folder = store()?.stage(
-                &Package { offer, bytes },
+                &package,
                 cancel,
                 #[cfg(test)]
                 || {},
             )?;
-            Ok(Reply::Ready(folder))
+            Ok(Reply::Ready(folder, package.offer))
         }
     }
 }
@@ -259,6 +266,7 @@ pub(crate) enum Command {
     Background,
     RetryPreference,
     Accept,
+    Install,
     Later,
 }
 
@@ -271,7 +279,7 @@ enum Phase {
     Prompt(Offer),
     Downloading,
     Cancelling,
-    Ready(String),
+    Ready(String, Offer),
 }
 
 fn eligible(package: &str, testing: bool, has_args: bool, preview: bool) -> bool {
@@ -320,7 +328,7 @@ impl Session {
             return Self::default();
         }
         let mut s = Self::loading();
-        s.start(Job::Load);
+        s.start(Job::Startup);
         s
     }
 
@@ -350,10 +358,10 @@ impl Session {
             Phase::Preference => "Reading or saving update settings...",
             Phase::Checking => "Checking for a stable release...",
             Phase::Notice(_) => "Newer version listed on GitHub.",
-            Phase::Prompt(_) => "Download this update?",
+            Phase::Prompt(_) => "A signed update is available.",
             Phase::Downloading => "Downloading and verifying...",
             Phase::Cancelling => "Cancelling...",
-            Phase::Ready(_) => "Verified copy saved.",
+            Phase::Ready(..) => "Verified and ready to install.",
         }
     }
     pub(super) fn notice(&self) -> Option<&str> {
@@ -374,10 +382,30 @@ impl Session {
         }
     }
     pub(super) fn folder(&self) -> Option<&str> {
-        if let Phase::Ready(folder) = &self.phase {
+        if let Phase::Ready(folder, _) = &self.phase {
             Some(folder)
         } else {
             None
+        }
+    }
+    pub(super) fn ready_version(&self) -> Option<&str> {
+        if let Phase::Ready(_, offer) = &self.phase {
+            Some(&offer.tag)
+        } else {
+            None
+        }
+    }
+    pub(super) fn install(&mut self) -> Option<storage::Restart> {
+        let Phase::Ready(folder, offer) = &self.phase else {
+            return None;
+        };
+        let result = storage::Store::local().and_then(|store| store.install(folder, offer));
+        match result {
+            Ok(restart) => Some(restart),
+            Err(reason) => {
+                self.phase = Phase::Idle(reason);
+                None
+            }
         }
     }
     pub(super) fn can_check(&self) -> bool {
@@ -457,7 +485,7 @@ impl Session {
             (Phase::Checking, Ok(Reply::Current)) => Phase::Idle("No newer stable version found."),
             (Phase::Checking, Ok(Reply::Notice(tag))) => Phase::Notice(tag),
             (Phase::Checking, Ok(Reply::Prompt(o))) => Phase::Prompt(o),
-            (Phase::Downloading, Ok(Reply::Ready(folder))) => Phase::Ready(folder),
+            (Phase::Downloading, Ok(Reply::Ready(folder, offer))) => Phase::Ready(folder, offer),
             _ => Phase::Idle(INVALID),
         };
     }

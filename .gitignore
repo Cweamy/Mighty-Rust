@@ -5,6 +5,8 @@
 !/Cargo.lock
 !/build.rs
 !/logo.ico
+!/tools/
+!/tools/sign-update.ps1
 !/LICENSE
 !/README.md
 

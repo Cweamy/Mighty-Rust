@@ -1,5 +1,5 @@
 //! All children are single components opened relative to held directory
-//! handles. Never follow a junction or reopen a verified file by name.
+//! handles. Revalidate staged bytes on installation and before relaunch.
 use super::{ASSET, Cancel, Package, Result, version};
 use std::{
     ffi::{OsStr, OsString, c_void},
@@ -178,6 +178,9 @@ fn child(parent: &File, name: &OsStr, disposition: u32, kind: u32, access: u32) 
     // Keep parents open without delete sharing. Files are exclusive.
     let share = if kind == DIRECTORY {
         SHARE_READ_WRITE
+    } else if access == DELETE || access == GENERIC_READ {
+        // A running image may have outstanding readers. Deny writes and renames.
+        1
     } else {
         0
     };
@@ -299,6 +302,26 @@ impl Store {
         }
         Ok(())
     }
+    // Opting out leaves the Updates directory in place. Only initialize
+    // startup checks on first use of a new update profile.
+    pub(super) fn initial(mut self, cancel: &Cancel) -> Result<bool> {
+        cancel.active()?;
+        self.descend(OsStr::new("MightyRust"), OPEN_IF)?;
+        match self.descend(OsStr::new("Updates"), CREATE) {
+            Ok(()) => {
+                self.0.pop();
+                self.0.pop();
+                self.set_automatic(true, cancel)?;
+                Ok(true)
+            }
+            Err(TAKEN) => {
+                self.0.pop();
+                self.automatic()
+            }
+            Err(_) => Err(PREFERENCE),
+        }
+    }
+
     pub(super) fn automatic(mut self) -> Result<bool> {
         match self.updates(OPEN).and_then(|_| self.marker()) {
             Ok(_) => Ok(true),
@@ -440,8 +463,13 @@ impl Store {
 
 fn publish(file: &File, folder: &File, name: &str) -> Result<()> {
     // FILE_RENAME_INFORMATION. Never replace a destination in the held directory.
-    const CAPACITY: usize = 32;
-    if !matches!(name, PREF | ASSET) || !name.is_ascii() || name.len() > CAPACITY {
+    const CAPACITY: usize = 255;
+    let length = name.encode_utf16().count();
+    if length == 0
+        || length > CAPACITY
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.ends_with(['.', ' '])
+    {
         return Err(UNSAFE);
     }
     #[repr(C)]
@@ -454,7 +482,7 @@ fn publish(file: &File, folder: &File, name: &str) -> Result<()> {
     let mut info = Rename {
         flags: 0,
         root: folder.as_raw_handle(),
-        bytes: (name.len() * 2) as u32,
+        bytes: (length * 2) as u32,
         name: [0; CAPACITY],
     };
     for (out, ch) in info.name.iter_mut().zip(name.encode_utf16()) {
@@ -473,4 +501,101 @@ fn publish(file: &File, folder: &File, name: &str) -> Result<()> {
         return Err(BLOCKED);
     }
     Ok(())
+}
+
+// Keep the verified executable and every parent locked until CreateProcess
+// has opened the new image. Only the running program's own path is eligible.
+pub(in crate::overlay) struct Restart {
+    _directory: Store,
+    _image: File,
+    path: std::path::PathBuf,
+}
+impl Restart {
+    pub(in crate::overlay) fn launch(self) -> std::io::Result<()> {
+        std::process::Command::new(&self.path).spawn()?;
+        Ok(())
+    }
+}
+
+const DENIED: &str = "Cannot replace this copy. Check folder permissions.";
+const BACKUP: &str = "Update interrupted. Keep the .bak file.";
+
+impl Store {
+    pub(super) fn install(self, folder: &str, offer: &super::Offer) -> Result<Restart> {
+        let path = std::env::current_exe().map_err(|_| DENIED)?;
+        self.replace(folder, offer, &path)
+    }
+
+    pub(super) fn replace(
+        mut self,
+        folder: &str,
+        offer: &super::Offer,
+        path: &Path,
+    ) -> Result<Restart> {
+        if version(offer.tag.strip_prefix('v').ok_or(UNSAFE)?)? <= version(super::CURRENT)? {
+            return Err(UNSAFE);
+        }
+        self.updates(OPEN)?;
+        self.descend(OsStr::new(folder), OPEN)?;
+        let source = child(
+            self.parent(),
+            OsStr::new(ASSET),
+            OPEN,
+            NON_DIRECTORY,
+            GENERIC_READ,
+        )?;
+        let read_checked = |file: &File| {
+            let bytes = super::transport::receive(file, offer.size, &Cancel::default())?;
+            offer.verify(&bytes)?;
+            Ok(bytes)
+        };
+        let bytes = read_checked(&source)?;
+        let directory = Self::at(path.parent().ok_or(DENIED)?)?;
+        let parent = directory.parent();
+        let name = path.file_name().and_then(OsStr::to_str).ok_or(DENIED)?;
+        if !name.to_ascii_lowercase().ends_with(".exe") {
+            return Err(DENIED);
+        }
+        // The staging directory may be on a different drive. Write next to
+        // the app so both renames are local, without overwriting other files.
+        let id = std::process::id();
+        let temp = format!("mighty-{id}.part");
+        let backup = format!("mighty-{}-{id}.bak", super::CURRENT);
+        let mut next = child(
+            parent,
+            OsStr::new(&temp),
+            CREATE,
+            NON_DIRECTORY,
+            GENERIC_READ | GENERIC_WRITE | DELETE,
+        )
+        .map_err(|_| DENIED)?;
+        let result = (|| {
+            next.write_all(&bytes)
+                .and_then(|_| next.sync_all())
+                .and_then(|_| next.rewind())
+                .map_err(|_| BLOCKED)?;
+            read_checked(&next)?;
+            single_file(&next)?;
+            let old =
+                child(parent, OsStr::new(name), OPEN, NON_DIRECTORY, DELETE).map_err(|_| DENIED)?;
+            publish(&old, parent, &backup).map_err(|_| DENIED)?;
+            if publish(&next, parent, name).is_err() {
+                publish(&old, parent, name).map_err(|_| BACKUP)?;
+                return Err(DENIED);
+            }
+            Ok(())
+        })();
+        if let Err(msg) = result {
+            let _ = remove_marker(&next);
+            return Err(msg);
+        }
+        drop(next);
+        let image = child(parent, OsStr::new(name), OPEN, NON_DIRECTORY, GENERIC_READ)?;
+        read_checked(&image)?;
+        Ok(Restart {
+            _directory: directory,
+            _image: image,
+            path: path.to_owned(),
+        })
+    }
 }

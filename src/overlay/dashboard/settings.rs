@@ -307,7 +307,7 @@ fn controls(ui: &Overlay, mut put: impl FnMut(i32, i32, i32, Action, Style)) {
             UPDATES + 213,
             186,
             Update(Command::Accept),
-            Button("Download verified copy"),
+            Choice("Download", true),
         );
         put(
             X + 210,
@@ -316,7 +316,24 @@ fn controls(ui: &Overlay, mut put: impl FnMut(i32, i32, i32, Action, Style)) {
             Update(Command::Later),
             Button("Later"),
         );
-    } else if u.notice().is_some() || u.folder().is_some() {
+    } else if u.folder().is_some() {
+        if ui.idle_for_relaunch() || ui.pressed == Some(Update(Command::Install)) {
+            put(
+                X + 12,
+                UPDATES + 260,
+                186,
+                Update(Command::Install),
+                Choice("Replace and restart", true),
+            );
+        }
+        put(
+            X + 210,
+            UPDATES + 260,
+            88,
+            Update(Command::Later),
+            Button("Later"),
+        );
+    } else if u.notice().is_some() {
         put(
             R - 100,
             UPDATES + 260,
@@ -451,7 +468,7 @@ pub(super) unsafe fn draw(ui: &Overlay, dc: HDC) {
     let label = if ui.updates.has_update() {
         "Update found"
     } else if ui.updates.folder().is_some() {
-        "Copy saved"
+        "Ready"
     } else {
         "Updates"
     };
@@ -639,48 +656,44 @@ pub(super) unsafe fn draw(ui: &Overlay, dc: HDC) {
                 13,
                 MUTED,
             );
-        } else if let Some(folder) = u.folder() {
+        } else if let Some(version) = u.ready_version() {
             card(UPDATES + 125, 155, &[]);
             text(
                 dc,
                 X + 12,
                 y(UPDATES + 146),
-                "In File Explorer, enter this folder in the address bar",
-                13,
-                MUTED,
+                &format!("{version}  ·  Download verified"),
+                15,
+                TEXT,
             );
             text(
                 dc,
                 X + 12,
-                y(UPDATES + 171),
-                r"%LOCALAPPDATA%\MightyRust\Updates",
+                y(UPDATES + 178),
+                "Replace this EXE and reopen Cream's Macro.",
                 14,
                 TEXT,
             );
             text(
                 dc,
                 X + 12,
-                y(UPDATES + 196),
-                &format!("Open folder {folder}"),
-                14,
-                TEXT,
-            );
-            text(
-                dc,
-                X + 12,
-                y(UPDATES + 222),
-                "Close all instances, then start mighty-rust.exe there manually.",
+                y(UPDATES + 203),
+                "Settings stay in place. The old EXE is kept as a .bak file.",
                 13,
                 MUTED,
             );
-            text(
-                dc,
-                X + 12,
-                y(UPDATES + 260),
-                "Your current copy stays where it is.",
-                13,
-                MUTED,
-            );
+            if !ui.idle_for_relaunch()
+                && ui.pressed != Some(Action::Update(updates::Command::Install))
+            {
+                text(
+                    dc,
+                    X + 12,
+                    y(UPDATES + 230),
+                    "Stop training and finish active tasks first.",
+                    13,
+                    ACCENT,
+                );
+            }
         } else if u.enabled() {
             text(
                 dc,
@@ -788,6 +801,16 @@ mod tests {
             ui.hit(X + 245, TOP + 213),
             Some(Action::Update(Command::Later))
         );
+        ui.updates.begin_fixture_download();
+        ui.updates.deliver_fixture_ready();
+        assert_eq!(
+            ui.hit(X + 40, TOP + 260),
+            Some(Action::Update(Command::Install))
+        );
+        ui.pressed = ui.press(X + 40, TOP + 260);
+        assert_eq!(ui.hit(X + 40, TOP + 260), ui.pressed);
+        ui.pressed = None;
+        ui.updates = updates::Session::signed_prompt_fixture();
         ui.updates.begin_fixture_download();
         ui.pressed = ui.press(26, TITLE / 2);
         assert_eq!(ui.pressed, Some(Action::Close));

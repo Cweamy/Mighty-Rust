@@ -691,6 +691,7 @@ pub fn run(game: HWND) -> io::Result<()> {
         }
         ui.transition = std::time::Instant::now();
         ui.updates = updates::Session::live();
+        let mut restart = None;
         let mut right_pressed = false;
         let mut msg = MSG::default();
         let mut lifting_clock = lift_clock::LiftClock::default();
@@ -1180,6 +1181,15 @@ pub fn run(game: HWND) -> io::Result<()> {
                     let (x, y) = click_point(msg.lParam);
                     if ui.pressed.is_some() && !ui.moved && ui.pressed == ui.hit(x, y) {
                         match ui.pressed {
+                            Some(Action::Update(updates::Command::Install)) => {
+                                ui.pressed = None;
+                                if ui.idle_for_relaunch() {
+                                    restart = ui.updates.install();
+                                    if restart.is_some() {
+                                        break;
+                                    }
+                                }
+                            }
                             Some(Action::Update(cmd)) => ui.updates.act(cmd),
                             Some(Action::ShowUpdates) => ui.scrolling.updates(),
                             Some(Action::Close) => {
@@ -1412,6 +1422,9 @@ pub fn run(game: HWND) -> io::Result<()> {
         SelectObject(buffer, previous);
         DeleteObject(bitmap);
         DeleteDC(buffer);
+        if let Some(restart) = restart {
+            restart.launch()?;
+        }
         Ok(())
     }
 }

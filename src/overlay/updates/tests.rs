@@ -587,7 +587,7 @@ fn later_cancel_and_close_down_discard_late_results_before_release() {
             s.close_pressed();
         }
         assert!(s.cancel.active().is_err());
-        s.complete(Ok(Reply::Ready("v1.2.3".into())), now);
+        s.complete(Ok(Reply::Ready("v1.2.3".into(), sample_offer())), now);
         assert!(s.folder().is_none());
         assert!(!s.poll(true));
         s.close_pressed();
@@ -786,7 +786,10 @@ impl Session {
         ));
     }
     pub(in super::super) fn deliver_fixture_ready(&mut self) {
-        self.complete(Ok(Reply::Ready("v1.2.3".into())), Instant::now());
+        self.complete(
+            Ok(Reply::Ready("v1.2.3".into(), sample_offer())),
+            Instant::now(),
+        );
     }
 }
 
@@ -937,4 +940,87 @@ fn cancellation_after_metadata_stops_both_modes() {
         );
         assert!(matches!(result, Err("Cancelled.")));
     }
+}
+
+#[test]
+fn first_start_checks_immediately_and_respects_later_opt_out() {
+    let f = Fixture::new();
+    let now = Instant::now();
+    let mut session = Session::loading();
+    session.complete(preference_job(&f, Job::Startup, &session.cancel), now);
+    assert!(matches!(session.due(now), Some(Job::Automatic)));
+    f.store().set_automatic(false, &Cancel::default()).unwrap();
+    assert!(!f.store().initial(&Cancel::default()).unwrap());
+}
+
+#[test]
+fn install_refuses_changed_bytes_and_preserves_the_previous_file() {
+    let f = Fixture::new();
+    let exe = f.0.join("Cream's Macro (1).exe");
+    fs::write(&exe, b"original").unwrap();
+    let p = package();
+    let folder = f.store().stage(&p, &Cancel::default(), || {}).unwrap();
+    let staged = f.updates().join(&folder).join(ASSET);
+    fs::write(&staged, b"bad").unwrap();
+    assert!(f.store().replace(&folder, &p.offer, &exe).is_err());
+    assert_eq!(fs::read(&exe).unwrap(), b"original");
+    fs::write(&staged, &p.bytes).unwrap();
+    let backup =
+        f.0.join(format!("mighty-{CURRENT}-{}.bak", std::process::id()));
+    fs::write(&backup, b"other").unwrap();
+    assert!(f.store().replace(&folder, &p.offer, &exe).is_err());
+    assert_eq!(fs::read(&backup).unwrap(), b"other");
+    assert_eq!(fs::read(&exe).unwrap(), b"original");
+    fs::remove_file(&backup).unwrap();
+    let ready = f.store().replace(&folder, &p.offer, &exe).unwrap();
+    assert!(fs::write(&exe, b"change").is_err());
+    drop(ready);
+    assert_eq!(fs::read(&exe).unwrap(), b"abc");
+    assert_eq!(fs::read(&backup).unwrap(), b"original");
+}
+
+#[test]
+fn replace_running_fixture() {
+    use std::process::{Command, Stdio};
+    if std::env::var_os("MIGHTY_TEST_UPDATE_CHILD").is_some() {
+        let _ = std::io::stdin().read_line(&mut String::new());
+        return;
+    }
+    let f = Fixture::new();
+    let exe = f.0.join(ASSET);
+    fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    let mut child = Command::new(&exe)
+        .args([
+            "--exact",
+            "overlay::updates::tests::replace_running_fixture",
+        ])
+        .env("MIGHTY_TEST_UPDATE_CHILD", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let p = package();
+    let folder = f.store().stage(&p, &Cancel::default(), || {}).unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    let result = f.store().replace(&folder, &p.offer, &exe);
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    drop(result.unwrap());
+    assert_eq!(fs::read(&exe).unwrap(), b"abc");
+}
+
+#[test]
+#[ignore = "Run against locally signed assets before publishing a release"]
+fn verify_local_release_bundle() {
+    let dir = PathBuf::from(std::env::var_os("MIGHTY_RELEASE_BUNDLE").unwrap());
+    let tag = format!("v{CURRENT}");
+    let offer = authenticate(
+        "0.0.0",
+        PIN.as_ref().unwrap(),
+        &tag,
+        &fs::read(dir.join("mighty-update.txt")).unwrap(),
+        &fs::read(dir.join("mighty-update.sig")).unwrap(),
+    )
+    .unwrap();
+    offer.verify(&fs::read(dir.join(ASSET)).unwrap()).unwrap();
 }
