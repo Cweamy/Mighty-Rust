@@ -1,0 +1,328 @@
+name: Macro CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      stage-release:
+        type: boolean
+        default: false
+    outputs:
+      artifact-id:
+        value: ${{ jobs.release-verify.outputs.artifact-id }}
+      sha256:
+        value: ${{ jobs.release-verify.outputs.sha256 }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: powershell
+
+env:
+  RUST_TARGET: x86_64-pc-windows-msvc
+  CARGO_TERM_COLOR: never
+
+jobs:
+  admit-release:
+    name: Verify release opt-in and owner tag
+    if: >-
+      inputs.stage-release &&
+      github.repository == 'Cweamy/Mighty-Rust' &&
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.run_attempt == 1 &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.event.sender.id == github.repository_owner_id &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      vars.MIGHTY_RUST_RELEASE_ENABLED == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.ancestry.outputs.ready }}
+      commit: ${{ steps.ancestry.outputs.commit }}
+    steps:
+      - name: Require an existing release environment with reviewers
+        id: protection
+        run: |
+          $uri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/environments/release"
+          try {
+            $environment = Invoke-RestMethod -Uri $uri -TimeoutSec 15 -UseBasicParsing
+          } catch {
+            Write-Output '::notice::Release skipped because the release environment could not be verified.'
+            return
+          }
+          $review = $environment.protection_rules | Where-Object {
+            $_.type -ceq 'required_reviewers' -and @($_.reviewers | Where-Object { $_ }).Count -gt 0
+          }
+          if ($environment.name -cne 'release' -or !$review) {
+            Write-Output '::notice::Release skipped because the release environment has no required reviewers.'
+            return
+          }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, 'review-required=true' + [char]10)
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.protection.outputs.review-required == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require a stable version tag on main history
+        id: ancestry
+        if: steps.protection.outputs.review-required == 'true'
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '\Av(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\z') {
+            throw 'Expected a stable vX.Y.Z tag without leading zeroes.'
+          }
+          $eventCommit = git rev-parse --verify "$($env:GITHUB_SHA)^{commit}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $head = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($head -cne $eventCommit) { throw 'Checkout does not match the push event.' }
+          git merge-base --is-ancestor $eventCommit refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'The release commit must be an ancestor of main.' }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "commit=$eventCommit" + [char]10 + 'ready=true' + [char]10)
+
+  verify:
+    name: Verify macro on Windows x64
+    if: ${{ !inputs.stage-release }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps: &verify-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare source-only package and locked dependencies
+        id: prepare
+        env:
+          RELEASE_BUILD: ${{ inputs.stage-release && 'true' || 'false' }}
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'macro-source'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'src'
+          New-Item -ItemType Directory -Path $package | Out-Null
+          Copy-Item -LiteralPath @('Cargo.toml', 'Cargo.lock') -Destination $package
+          Get-ChildItem -LiteralPath $source -Recurse -File -Filter '*.rs' | ForEach-Object {
+            $relative = $_.FullName.Substring($env:GITHUB_WORKSPACE.Length + 1)
+            $destination = Join-Path $package $relative
+            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
+            Copy-Item -LiteralPath $_.FullName -Destination $destination
+          }
+
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Set-Location -LiteralPath $package
+          if ($env:RELEASE_BUILD -ceq 'true') {
+            $metadata = cargo +stable-x86_64-pc-windows-msvc metadata --offline --locked --no-deps --format-version 1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $macro = ($metadata | ConvertFrom-Json).packages
+            if (@($macro).Count -ne 1 -or $macro.name -cne 'mighty-rust' -or "v$($macro.version)" -cne $env:GITHUB_REF_NAME) {
+              throw 'The release tag must match the mighty-rust Cargo package version.'
+            }
+          }
+          cargo +stable-x86_64-pc-windows-msvc fetch --locked --target $env:RUST_TARGET
+
+      - name: Check formatting
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/macro-source
+        run: cargo +stable-x86_64-pc-windows-msvc fmt --all -- --check
+
+      - name: Check all targets
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/macro-source
+        run: cargo +stable-x86_64-pc-windows-msvc check --offline --locked --all-targets --target $env:RUST_TARGET
+
+      - name: Run default tests with isolated app data and temporary files
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/macro-source
+        run: |
+          foreach ($name in @('APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP')) {
+            $dir = Join-Path $env:RUNNER_TEMP "macro-test-$name"
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            Set-Item -Path "Env:$name" -Value $dir
+          }
+          foreach ($name in @('MIGHTY_RUST_TEST_INSTANCE_CHILD', 'LIFT_UI_PREVIEW', 'SETTINGS_PREVIEW')) {
+            Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
+          }
+          cargo +stable-x86_64-pc-windows-msvc test --offline --locked --target $env:RUST_TARGET -- --test-threads=1
+
+      - name: Run Clippy with warnings denied
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/macro-source
+        run: cargo +stable-x86_64-pc-windows-msvc clippy --offline --locked --all-targets --target $env:RUST_TARGET -- -D warnings
+
+      - name: Build and scan release executable
+        id: privacy
+        working-directory: ${{ runner.temp }}/macro-source
+        run: |
+          function Assert-ExecutablePrivacy([string]$path, [string[]]$roots) {
+            try {
+              $bytes = [IO.File]::ReadAllBytes($path)
+              if ($bytes.Length -lt 70 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5a4d) {
+                throw 'Invalid executable.'
+              }
+              $offset = [BitConverter]::ToInt32($bytes, 60)
+              if ($offset -lt 64 -or $offset -gt ($bytes.Length - 6) -or
+                  [BitConverter]::ToUInt32($bytes, $offset) -ne 0x4550 -or
+                  [BitConverter]::ToUInt16($bytes, $offset + 4) -ne 0x8664) {
+                throw 'Invalid executable.'
+              }
+              $texts = @([Text.Encoding]::UTF8.GetString($bytes))
+              foreach ($encoding in @([Text.Encoding]::Unicode, [Text.Encoding]::BigEndianUnicode)) {
+                foreach ($start in @(0, 1)) {
+                  $length = $bytes.Length - $start
+                  $texts += $encoding.GetString($bytes, $start, $length - ($length % 2))
+                }
+              }
+            } catch {
+              throw 'Executable could not be read and validated for the path scan.'
+            }
+            foreach ($value in $texts) {
+              $normalized = $value.Replace('\', '/')
+              if ($normalized -match '/(?:users|documents and settings)/') {
+                throw 'Executable contains a local build path.'
+              }
+              foreach ($root in $roots) {
+                if ($normalized.IndexOf($root.Replace('\', '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                  throw 'Executable contains a local build path.'
+                }
+              }
+            }
+          }
+
+          $sourceRoot = (Get-Location).Path
+          $cargoRoot = $env:CARGO_HOME
+          if (!$cargoRoot -and $env:USERPROFILE) { $cargoRoot = Join-Path $env:USERPROFILE '.cargo' }
+          $rustupRoot = $env:RUSTUP_HOME
+          if (!$rustupRoot -and $env:USERPROFILE) { $rustupRoot = Join-Path $env:USERPROFILE '.rustup' }
+          $roots = @()
+          try {
+            foreach ($root in @($sourceRoot, $env:GITHUB_WORKSPACE, $cargoRoot, $rustupRoot, $env:USERPROFILE, $env:RUNNER_TEMP)) {
+              if ($root -notmatch '\A[A-Za-z]:[\\/]') { throw 'Invalid build root.' }
+              $absolute = [IO.Path]::GetFullPath($root).TrimEnd([char]92, [char]47)
+              if ($absolute.Length -le 3 -or $absolute -match '["=\x00-\x1f]') { throw 'Invalid build root.' }
+              if ($roots -notcontains $absolute) { $roots += $absolute }
+            }
+          } catch {
+            throw 'Could not establish safe absolute build roots for the release.'
+          }
+
+          # Rust applies the last matching prefix. Put the most specific roots last.
+          $roots = @($roots | Sort-Object Length)
+          $rustFlags = for ($index = 0; $index -lt $roots.Count; $index++) {
+            $root = $roots[$index]
+            foreach ($variant in @($root, $root.Replace('\', '/')) | Select-Object -Unique) {
+              "--remap-path-prefix=$variant=/_build/r$index"
+            }
+          }
+          $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]31
+
+          # The native dependency also embeds filenames through MSVC.
+          $nativeFlags = @('/experimental:deterministic')
+          for ($index = 0; $index -lt $roots.Count; $index++) {
+            $root = $roots[$index]
+            $nativeFlags += ('"/pathmap:{0}=X:\build\r{1}"' -f $root, $index)
+          }
+          $env:CC_SHELL_ESCAPED_FLAGS = '1'
+          $env:CFLAGS_x86_64_pc_windows_msvc = $nativeFlags -join ' '
+          $env:CXXFLAGS_x86_64_pc_windows_msvc = $env:CFLAGS_x86_64_pc_windows_msvc
+
+          $env:CARGO_TARGET_DIR = Join-Path $sourceRoot 'target'
+
+          function Write-SafeBuildDiagnostics([object[]]$lines, [string[]]$privateRoots) {
+            $prefixes = @($privateRoots | Sort-Object Length -Descending)
+            $reported = [Collections.Generic.HashSet[string]]::new()
+            foreach ($line in $lines) {
+              $safe = ([string]$line).Replace('\', '/')
+              foreach ($prefix in $prefixes) {
+                $safe = [regex]::Replace($safe, [regex]::Escape($prefix.Replace('\', '/')), '<build-path>', 'IgnoreCase,CultureInvariant')
+              }
+              $safe = $safe -replace '(?i)(?:[a-z]:/+|//|/(?:users|home|documents and settings)/)[^\r\n"<>|]*', '<absolute-path>'
+              # Emit only fixed text and recognized codes. Build scripts and tools can print
+              # arbitrary text, including credentials and GitHub workflow commands.
+              # Native diagnostics often place a filename before the code. Read only
+              # the bounded code from the original line before falling back to generic diagnostics.
+              if ([string]$line -match '(?i)\b(?:fatal error|error|warning)\s+(LNK[0-9]{4}|[CD][0-9]{4})\s*:') {
+                $code = $Matches[1].ToUpperInvariant()
+                $diagnostic = switch ($code) {
+                  'LNK1104' { 'MSVC LNK1104: could not open an input file' }
+                  'LNK2019' { 'MSVC LNK2019: unresolved external symbol' }
+                  'LNK2001' { 'MSVC LNK2001: unresolved external symbol' }
+                  'LNK1120' { 'MSVC LNK1120: unresolved external symbols remain' }
+                  'C1083' { 'MSVC C1083: could not open a required file' }
+                  default { "MSVC diagnostic $code" }
+                }
+              } else {
+                $diagnostic = switch -Regex ($safe) {
+                  '^\s*(error|warning)\[(E[0-9]{4})\]:' {
+                    'Rust {0} {1}' -f $Matches[1].ToLowerInvariant(), $Matches[2].ToUpperInvariant()
+                    break
+                  }
+                  '^\s*error: linking with\b' { 'Rust: linker invocation failed'; break }
+                  '^\s*error: failed to run custom build command\b' { 'Cargo: dependency build command failed'; break }
+                  '^\s*error:' { 'Cargo or Rust: uncoded build error'; break }
+                  '^\s*warning:' { 'Cargo or Rust: uncoded build warning'; break }
+                }
+              }
+              if ($diagnostic -and $reported.Count -lt 40 -and $reported.Add($diagnostic)) {
+                Write-Output "Build diagnostic: $diagnostic"
+              }
+            }
+          }
+
+          $executable = Join-Path $env:CARGO_TARGET_DIR "$env:RUST_TARGET/release/mighty-rust.exe"
+          if (Test-Path -LiteralPath $executable) { throw 'A release executable already exists before the build.' }
+          $cargo = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (!$cargo) { throw 'Cargo executable was unavailable for the release build.' }
+          $previousPreference = $ErrorActionPreference
+          try {
+            $ErrorActionPreference = 'Continue'
+            $buildOutput = @(& $cargo.Source +stable-x86_64-pc-windows-msvc build --offline --locked --release --target $env:RUST_TARGET --bin mighty-rust 2>&1)
+            $buildExit = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $previousPreference
+          }
+          Write-SafeBuildDiagnostics $buildOutput $roots
+          if ($null -eq $buildExit) { throw 'The release build did not return an exit code.' }
+          if ($buildExit -ne 0) {
+            Write-Output "Release build failed with exit code $buildExit."
+            exit $buildExit
+          }
+          Assert-ExecutablePrivacy $executable $roots
+
+      - name: Record executable hash
+        id: digest
+        if: ${{ success() && github.job == 'release-verify' && inputs.stage-release && steps.privacy.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/macro-source
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "target/$env:RUST_TARGET/release/mighty-rust.exe").Hash.ToLowerInvariant()
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "sha256=$hash" + [char]10)
+
+      - name: Upload executable for attestation and draft
+        id: upload
+        if: ${{ success() && github.job == 'release-verify' && inputs.stage-release && steps.privacy.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mighty-rust-windows-x64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/macro-source/target/x86_64-pc-windows-msvc/release/mighty-rust.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  release-verify:
+    name: Review, verify and stage the Windows release
+    needs: admit-release
+    if: inputs.stage-release && github.run_attempt == 1 && needs.admit-release.outputs.ready == 'true'
+    environment: release
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    steps: *verify-steps

@@ -1,0 +1,236 @@
+name: Macro release draft
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions: {}
+
+concurrency:
+  group: macro-release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: powershell
+
+jobs:
+  tag:
+    name: Verify release opt-in and owner tag
+    if: >-
+      github.repository == 'Cweamy/Mighty-Rust' &&
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.run_attempt == 1 &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.event.sender.id == github.repository_owner_id &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      vars.MIGHTY_RUST_RELEASE_ENABLED == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.ancestry.outputs.ready }}
+      commit: ${{ steps.ancestry.outputs.commit }}
+    steps:
+      - name: Require an existing release environment with reviewers
+        id: protection
+        run: |
+          $uri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/environments/release"
+          try {
+            $environment = Invoke-RestMethod -Uri $uri -TimeoutSec 15 -UseBasicParsing
+          } catch {
+            Write-Output '::notice::Release skipped because the release environment could not be verified.'
+            return
+          }
+          $review = $environment.protection_rules | Where-Object {
+            $_.type -ceq 'required_reviewers' -and @($_.reviewers | Where-Object { $_ }).Count -gt 0
+          }
+          if ($environment.name -cne 'release' -or !$review) {
+            Write-Output '::notice::Release skipped because the release environment has no required reviewers.'
+            return
+          }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, 'review-required=true' + [char]10)
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.protection.outputs.review-required == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require a stable version tag on main history
+        id: ancestry
+        if: steps.protection.outputs.review-required == 'true'
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '\Av(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\z') {
+            throw 'Expected a stable vX.Y.Z tag without leading zeroes.'
+          }
+          $eventCommit = git rev-parse --verify "$($env:GITHUB_SHA)^{commit}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $head = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($head -cne $eventCommit) { throw 'Checkout does not match the push event.' }
+          git merge-base --is-ancestor $eventCommit refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'The release commit must be an ancestor of main.' }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "commit=$eventCommit" + [char]10 + 'ready=true' + [char]10)
+
+  build:
+    name: Check, test, and build tagged source
+    needs: tag
+    if: >-
+      github.repository == 'Cweamy/Mighty-Rust' &&
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.run_attempt == 1 &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.event.sender.id == github.repository_owner_id &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      vars.MIGHTY_RUST_RELEASE_ENABLED == 'true' &&
+      needs.tag.outputs.ready == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      stage-release: true
+
+  attest:
+    name: Attest the executable from this build
+    needs: [tag, build]
+    if: >-
+      github.repository == 'Cweamy/Mighty-Rust' &&
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.run_attempt == 1 &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.event.sender.id == github.repository_owner_id &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      vars.MIGHTY_RUST_RELEASE_ENABLED == 'true' &&
+      needs.tag.outputs.ready == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Validate the artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+        run: |
+          if ($env:ARTIFACT_ID -cnotmatch '\A[1-9][0-9]*\z') { throw 'Missing build artifact ID.' }
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: payload
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Check executable hash before attesting
+        env:
+          EXPECTED_HASH: ${{ needs.build.outputs.sha256 }}
+          VERIFIED_COMMIT: ${{ needs.tag.outputs.commit }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath 'payload/mighty-rust.exe').Hash.ToLowerInvariant()
+          if ($hash -cne $env:EXPECTED_HASH) { throw 'Executable hash differs from the build output.' }
+          $summary = @(
+            '### Release build evidence'
+            ''
+            "- Tag: $env:GITHUB_REF_NAME"
+            "- Source commit: $env:VERIFIED_COMMIT"
+            "- Original artifact ID: $env:ARTIFACT_ID"
+            "- mighty-rust.exe SHA-256: $hash"
+            ''
+          ) -join [char]10
+          [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $summary + [char]10)
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: payload/mighty-rust.exe
+
+  draft:
+    name: Open a draft release for review
+    needs: [tag, build, attest]
+    if: >-
+      github.repository == 'Cweamy/Mighty-Rust' &&
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.run_attempt == 1 &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.event.sender.id == github.repository_owner_id &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      vars.MIGHTY_RUST_RELEASE_ENABLED == 'true' &&
+      needs.tag.outputs.ready == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: payload
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Verify executable and generate SHA-256 checksum file
+        working-directory: payload
+        env:
+          EXPECTED_HASH: ${{ needs.build.outputs.sha256 }}
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath 'mighty-rust.exe').Hash.ToLowerInvariant()
+          if ($hash -cne $env:EXPECTED_HASH) { throw 'Executable hash differs from the attested build.' }
+          $checksumPath = Join-Path (Get-Location) 'mighty-rust.exe.sha256'
+          [IO.File]::WriteAllText($checksumPath, "$hash  mighty-rust.exe" + [char]10)
+
+      - name: Check that the release tag still points to the verified commit
+        env:
+          EXPECTED_COMMIT: ${{ needs.tag.outputs.commit }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          $ref = "refs/tags/$env:GITHUB_REF_NAME"
+          $peeled = "$ref^{}"
+          $refs = git -c credential.helper= ls-remote --exit-code "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git" $ref $peeled
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $commits = @{}
+          foreach ($line in $refs) {
+            $commit, $name = $line -split [char]9, 2
+            $commits[$name] = $commit
+          }
+          $current = $commits[$ref]
+          if ($commits.ContainsKey($peeled)) { $current = $commits[$peeled] }
+          if ($env:EXPECTED_COMMIT -cnotmatch '\A[0-9a-f]{40}\z' -or $current -cne $env:EXPECTED_COMMIT) {
+            throw 'The release tag changed after verification.'
+          }
+
+      - name: Create draft and attach only the executable and checksum
+        working-directory: payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_COMMIT: ${{ needs.tag.outputs.commit }}
+          EXPECTED_HASH: ${{ needs.build.outputs.sha256 }}
+        run: |
+          # The authenticated list includes drafts visible to this release job.
+          $existingTags = gh api --method GET --paginate --jq '.[].tag_name' "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check for existing releases. No draft creation was attempted.' }
+          if ($existingTags -ccontains $env:GITHUB_REF_NAME) {
+            throw 'A draft or published release already exists for this tag. Inspect it manually before making any changes.'
+          }
+
+          $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/1"
+          $notes = @(
+            'Windows x64 MSVC build. Verify the SHA-256 checksum and GitHub build provenance.'
+            "Build run: $runUrl"
+            "Source commit: $env:EXPECTED_COMMIT"
+            "Executable SHA-256: $env:EXPECTED_HASH"
+            'For updater releases, attach the separately signed mighty-update.txt and mighty-update.sig before publishing.'
+          ) -join [char]10
+          $notesPath = Join-Path $env:RUNNER_TEMP 'mighty-rust-release-notes.md'
+          [IO.File]::WriteAllText($notesPath, $notes + [char]10)
+          gh release create $env:GITHUB_REF_NAME mighty-rust.exe mighty-rust.exe.sha256 --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title $env:GITHUB_REF_NAME --notes-file $notesPath
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Draft creation or asset upload failed. Inspect Releases for a partial draft. Verify the current tag, original build, SHA-256 and existing assets before recovering manually. Do not rerun or replace files.'
+          }
