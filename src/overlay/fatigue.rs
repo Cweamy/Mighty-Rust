@@ -34,7 +34,10 @@ impl Live {
     }
     pub fn gain(&self) -> Option<f64> {
         let diff = self.value?.checked_sub(self.start?)?;
-        (diff > 0 && self.completed > 0).then(|| diff as f64 / 100. / self.completed as f64)
+        if diff == 0 || self.completed == 0 {
+            return None;
+        }
+        Some(diff as f64 / 100. / self.completed as f64)
     }
     pub fn poll(&mut self, game: HWND) -> Option<Result<(), &'static str>> {
         let at = self.pending?;
@@ -85,6 +88,27 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gain_requires_known_readings_positive_progress_and_completed_units() {
+        for (start, value, completed, expected) in [
+            (None, None, 0, None),
+            (None, Some(250), 2, None),
+            (Some(100), None, 2, None),
+            (Some(100), Some(100), 2, None),
+            (Some(100), Some(250), 0, None),
+            (Some(100), Some(99), 2, None),
+            (Some(100), Some(250), 2, Some(0.75)),
+        ] {
+            let live = Live {
+                start,
+                value,
+                completed,
+                ..Live::default()
+            };
+            assert_eq!(live.gain(), expected, "{start:?} -> {value:?}, {completed}");
+        }
+    }
+
     #[test]
     fn measures_from_first_frame_and_rejects_uncertain_progress() {
         let mut f = Live::default();
