@@ -1,4 +1,4 @@
-name: Macro CI
+name: CI
 
 on:
   push:

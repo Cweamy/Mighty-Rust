@@ -10,14 +10,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Cweamy/Mighty-Rust/actions/workflows/ci.yml"><img src="https://github.com/Cweamy/Mighty-Rust/actions/workflows/ci.yml/badge.svg?branch=main" alt="Macro CI on main"></a>
+  <a href="https://github.com/Cweamy/Mighty-Rust/releases/latest"><img src="https://img.shields.io/github/v/release/Cweamy/Mighty-Rust?style=flat-square&amp;color=2563eb" alt="Latest release"></a>
+  <a href="https://github.com/Cweamy/Mighty-Rust/actions/workflows/ci.yml"><img src="https://github.com/Cweamy/Mighty-Rust/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="#build-on-windows"><img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square" alt="Windows x64"></a>
   <a href="https://github.com/Cweamy/Mighty-Rust/releases"><img src="https://img.shields.io/github/downloads/Cweamy/Mighty-Rust/mighty-rust.exe?style=flat-square&amp;label=EXE%20downloads&amp;color=159779" alt="EXE downloads"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT license"></a>
 </p>
 
 <p align="center">
-  <a href="#build-on-windows">Build</a> ·
+  <strong><a href="https://github.com/Cweamy/Mighty-Rust/releases/latest/download/mighty-rust.exe">Download for Windows</a></strong> ·
   <a href="#first-run">First run</a> ·
   <a href="#training-modes">Training modes</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
@@ -25,9 +26,15 @@
   <a href="https://github.com/Cweamy/Mighty-Rust/issues">Report a bug</a>
 </p>
 
-## Build on Windows
+## Download and install
 
-**Build from source for now.** The first Windows executable has yet to be published on [GitHub Releases](https://github.com/Cweamy/Mighty-Rust/releases). Update checks are optional. You download and install new builds yourself.
+1. Download [mighty-rust.exe](https://github.com/Cweamy/Mighty-Rust/releases/latest/download/mighty-rust.exe) for Windows x64. No installer is required.
+2. The EXE is unsigned. To verify it, run `Get-FileHash .\mighty-rust.exe -Algorithm SHA256` in PowerShell from the download folder and compare the result with the [release checksum](https://github.com/Cweamy/Mighty-Rust/releases/latest/download/mighty-rust.exe.sha256).
+3. Follow the [first-run guide](#first-run). Update checks are optional. Download new builds manually from [Releases](https://github.com/Cweamy/Mighty-Rust/releases).
+
+Only the optional local video recorders require `ffmpeg.exe` on your PATH.
+
+## Build on Windows
 
 Install stable Rust for Windows x64 (MSVC), Visual Studio Build Tools with **Desktop development with C++**, and a Windows SDK. Open PowerShell in the repository root and run
 
@@ -35,7 +42,7 @@ Install stable Rust for Windows x64 (MSVC), Visual Studio Build Tools with **Des
 cargo build --release --locked
 ```
 
-The build creates `target\release\mighty-rust.exe`. Only the optional local video recorders require `ffmpeg.exe` on your PATH.
+The build creates `target\release\mighty-rust.exe`.
 
 ## First run
 
@@ -67,10 +74,10 @@ Use the number in the first column with `--dry-run`.
 
 ### Preview a run
 
-Stop live training and keep the 800 × 599 Roblox window visible. This example samples Striking Power three times.
+Stop live training and keep the 800 × 599 Roblox window visible. Open PowerShell in the folder containing the EXE. This example samples Striking Power three times.
 
 ```powershell
-Start-Process -FilePath '.\target\release\mighty-rust.exe' -ArgumentList '--dry-run', '1', '--once' -NoNewWindow -Wait
+Start-Process -FilePath '.\mighty-rust.exe' -ArgumentList '--dry-run', '1', '--once' -NoNewWindow -Wait
 ```
 
 Compare health, stamina and food with the on-screen bars. The preview reports what it would do about food or combat. It leaves the window size alone, sends no input, requests no disconnects and writes no stats. Punch timing is tested separately. Neither the preview nor the tests check GitHub for updates.
